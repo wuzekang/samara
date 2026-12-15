@@ -10,6 +10,15 @@ new_key_type! {
     pub struct NodeKey;
 }
 
+/// Zero-sized marker that pins a reactive handle to the thread that created it.
+///
+/// Handles are thin references into a thread-local node graph: their keys only
+/// identify nodes within the creating thread's system, so moving a handle to
+/// another thread would silently alias an unrelated node there. A raw pointer
+/// is neither `Send` nor `Sync`, and `PhantomData` is zero-sized, `Copy`, and
+/// `Clone` — handles keep their layout and their `Copy`/`Clone` impls.
+pub(crate) type Local = std::marker::PhantomData<*const ()>;
+
 /// Trait for type-erased derived node operations
 pub trait ComputedOps {
     fn update(&mut self) -> bool;

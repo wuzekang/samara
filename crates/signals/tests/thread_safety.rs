@@ -1,67 +1,64 @@
-//! These tests demonstrate the thread-safety problem with reactive handles.
+//! Regression tests for thread safety of reactive handles.
 //!
-//! The reactive graph is thread-local (`REACTIVE_SYSTEM` is a `thread_local!`),
-//! and `NodeKey`s are plain slot indices into that graph. Moving a handle to
-//! another thread therefore does not carry the node with it — the key silently
-//! aliases whatever node occupies the same slot in the destination thread's
-//! graph, or hits a missing node and panics.
-//!
-//! Both tests below assert the behavior we actually want (the moved handle
-//! keeps referring to its own value). They fail until handles are made
-//! `!Send`/`!Sync`, at which point this code no longer compiles and is
-//! replaced by regression tests covering per-thread independence.
+//! Handles (`Signal`, `Computed`, `Effect`, `Scope`) reference nodes in a
+//! thread-local graph, so they are deliberately `!Send + !Sync`: the compiler
+//! rejects moving them across threads (e.g. `thread::spawn(move || s.get())`
+//! no longer compiles). These tests pin down what remains true: each thread
+//! has its own independent reactive system, and handles stay `Copy`.
 
 use samara_signals::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-/// A signal moved to another thread must not alias that thread's own signal.
-///
-/// Freshly spawned threads each start with a pristine reactive system, so
-/// node allocation order — and therefore the keys — is fully deterministic:
-/// `s` is the origin graph's first user node (slot 1), and `other` lands on
-/// the very same key in the child graph.
+/// Each freshly spawned thread builds its own graph from scratch. The same
+/// creation order yields the same node keys, but the graphs are unrelated:
+/// a signal in one thread is never visible — or aliased — in another.
 #[test]
-fn moved_signal_keeps_its_own_value() {
-    std::thread::spawn(move || {
-        let s = signal(42);
-
-        std::thread::spawn(move || {
-            let other = signal(99);
-            assert_eq!(other.get(), 99);
-            // The moved signal must still see the value it was created with.
-            // Before the fix this reads `99`: `s` and `other` share a node key
-            // inside the child thread's graph, so `s` aliases `other`.
-            assert_eq!(
-                s.get(),
-                42,
-                "moved signal aliased another thread's signal (read 99 instead of 42)"
-            );
-        })
-        .join()
-        .expect("child thread panicked");
+fn threads_have_independent_reactive_systems() {
+    std::thread::spawn(|| {
+        let a = signal(1);
+        let doubled = memo(move || a.get() * 2);
+        assert_eq!(doubled.get(), 2);
+        a.set(5);
+        assert_eq!(doubled.get(), 10);
     })
     .join()
-    .expect("origin thread panicked");
+    .unwrap();
+
+    std::thread::spawn(|| {
+        // Same node keys as the thread above, different graph entirely.
+        let b = signal(100);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let log2 = log.clone();
+        let _e = effect(move || {
+            log2.borrow_mut().push(b.get());
+        });
+        assert_eq!(*log.borrow(), vec![100]);
+        b.set(200);
+        assert_eq!(*log.borrow(), vec![100, 200]);
+    })
+    .join()
+    .unwrap();
 }
 
-/// A computed moved to another thread must not panic.
-///
-/// The child thread's graph contains only its root node, so the computed's
-/// key resolves to nothing there: reading it panics with "Computed accessed
-/// after cleanup" instead of returning the derived value. (If the keys
-/// happened to collide with a live node of a different kind, it would panic
-/// with "Node is not a Computed" or "Computed type mismatch" instead.)
+/// Handles must stay `Copy`: they are thin references, cheap to duplicate.
 #[test]
-fn moved_computed_does_not_panic() {
-    std::thread::spawn(move || {
-        let src = signal(1);
-        let c = computed(move |_prev: Option<i32>| src.get() + 1);
+fn handles_remain_copy() {
+    let s = signal(1);
+    let s_copy = s; // Signal: Copy
+    s.set(2);
+    assert_eq!(s_copy.get(), 2);
 
-        std::thread::spawn(move || {
-            assert_eq!(c.get(), 2);
-        })
-        .join()
-        .expect("child thread panicked while reading the moved computed");
-    })
-    .join()
-    .expect("origin thread panicked");
+    let src = signal(2);
+    let c = computed(move |_prev: Option<i32>| src.get() + 1);
+    let c_copy = c; // Computed: Copy
+    assert_eq!(*c_copy.peek(), 3);
+
+    let sc = scope(|| {});
+    let sc_copy = sc; // Scope: Copy
+    assert_eq!(sc, sc_copy);
+
+    let e = effect(|| {});
+    let e_copy = e; // Effect: Copy
+    e_copy.dispose();
 }

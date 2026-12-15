@@ -1,5 +1,5 @@
 use crate::runtime::REACTIVE_SYSTEM;
-use crate::types::{Location, NodeKey, caller};
+use crate::types::{Local, Location, NodeKey, caller};
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::{AddAssign, Deref, DerefMut};
@@ -7,6 +7,7 @@ use std::ops::{AddAssign, Deref, DerefMut};
 pub struct Signal<T> {
     node: NodeKey,
     _marker: PhantomData<T>,
+    _local: Local,
 }
 
 impl<T> Debug for Signal<T> {
@@ -14,6 +15,7 @@ impl<T> Debug for Signal<T> {
         f.debug_struct("Signal")
             .field("node", &self.node)
             .field("_marker", &self._marker)
+            .field("_local", &self._local)
             .finish()
     }
 }
@@ -23,6 +25,7 @@ impl<T> Clone for Signal<T> {
         Self {
             node: self.node,
             _marker: PhantomData,
+            _local: PhantomData,
         }
     }
 }
@@ -51,6 +54,7 @@ impl<T: 'static> Signal<T> {
         Self {
             node,
             _marker: PhantomData,
+            _local: PhantomData,
         }
     }
 
@@ -97,6 +101,7 @@ impl<T: 'static> Signal<T> {
         SignalReadGuard {
             node,
             _marker: PhantomData,
+            _local: PhantomData,
         }
     }
 
@@ -128,6 +133,7 @@ impl Signal<bool> {
 pub struct SignalWriteGuard<'a, T> {
     node: NodeKey,
     _marker: PhantomData<&'a mut T>,
+    _local: Local,
 }
 
 impl<T> SignalWriteGuard<'_, T> {
@@ -138,6 +144,7 @@ impl<T> SignalWriteGuard<'_, T> {
         Self {
             node,
             _marker: PhantomData,
+            _local: PhantomData,
         }
     }
 }
@@ -176,6 +183,7 @@ impl<T: 'static> DerefMut for SignalWriteGuard<'_, T> {
 pub struct SignalReadGuard<'a, T> {
     node: NodeKey,
     _marker: PhantomData<&'a T>,
+    _local: Local,
 }
 
 impl<T> SignalReadGuard<'_, T> {
@@ -190,6 +198,7 @@ impl<T> SignalReadGuard<'_, T> {
         Self {
             node,
             _marker: PhantomData,
+            _local: PhantomData,
         }
     }
 
@@ -203,6 +212,7 @@ impl<T> SignalReadGuard<'_, T> {
         Self {
             node,
             _marker: PhantomData,
+            _local: PhantomData,
         }
     }
 }
