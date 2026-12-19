@@ -1,6 +1,6 @@
 use crate::system::ReactiveSystemRef;
 use crate::types::{EffectNode, Link, NodeInner, NodeKey, ReactiveFlags, ReactiveNode};
-use crate::types::{Location, RefCell};
+use crate::types::Location;
 
 impl super::ReactiveSystem {
     /// Create a new effect node
@@ -31,7 +31,7 @@ impl super::ReactiveSystem {
         // The closure stays local for the initial run; the node is created
         // with inner == None and receives it afterwards, so the initial run
         // needs no take/restore round-trip at all.
-        let effect: Box<RefCell<F>> = Box::new(RefCell::new(effect));
+        let mut effect: Box<F> = Box::new(effect);
 
         let (prev_scope, prev_sub, node) = {
             let mut sys = this.borrow_mut();
@@ -62,7 +62,7 @@ impl super::ReactiveSystem {
         };
 
         // Initial run: user code — no system borrow held.
-        (effect.borrow_mut())();
+        (*effect)();
 
         {
             let mut sys = this.borrow_mut();
@@ -200,7 +200,7 @@ impl super::ReactiveSystem {
 
             // Clean up children from previous execution
             // This prevents memory leaks when effects run multiple times
-            let (taken, prev_scope, prev_sub) = {
+            let (mut taken, prev_scope, prev_sub) = {
                 let mut sys = this.borrow_mut();
                 sys.purge_child(node);
                 let prev_sub = sys.set_active_sub(Some(node));
@@ -212,8 +212,8 @@ impl super::ReactiveSystem {
             };
 
             // Effect body runs here (user code) — no system borrow held.
-            if let Some(effect) = &taken {
-                (effect.borrow_mut())();
+            if let Some(effect) = &mut taken {
+                effect();
             }
 
             // Restore previous scope

@@ -126,8 +126,7 @@ impl<T: 'static> Deref for ComputedRef<'_, T> {
                 .expect("Computed accessed after cleanup")
                 .inner
             {
-                let guard = inner.borrow();
-                guard
+                inner
                     .value_any()
                     .downcast_ref::<T>()
                     .map(|v| v as *const T)

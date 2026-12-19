@@ -1,8 +1,8 @@
 use crate::system::ReactiveSystemRef;
+use crate::types::Location;
 use crate::types::{
     ComputedNodeInner, ComputedOps, MemoNodeInner, NodeInner, NodeKey, ReactiveFlags, ReactiveNode,
 };
-use crate::types::{Location, RefCell};
 
 impl super::ReactiveSystem {
     /// Create a new memo node (with equality check)
@@ -11,8 +11,7 @@ impl super::ReactiveSystem {
         F: Fn() -> T + 'static,
         T: PartialEq + 'static,
     {
-        let inner: Box<RefCell<dyn ComputedOps>> =
-            Box::new(RefCell::new(MemoNodeInner::new(Box::new(getter))));
+        let inner: Box<dyn ComputedOps> = Box::new(MemoNodeInner::new(getter));
 
         let node = self.nodes.insert(ReactiveNode::new(
             NodeInner::Computed(inner),
@@ -30,8 +29,7 @@ impl super::ReactiveSystem {
         F: Fn(Option<T>) -> T + 'static,
         T: 'static,
     {
-        let inner: Box<RefCell<dyn ComputedOps>> =
-            Box::new(RefCell::new(ComputedNodeInner::new(Box::new(getter))));
+        let inner: Box<dyn ComputedOps> = Box::new(ComputedNodeInner::new(getter));
 
         let node = self.nodes.insert(ReactiveNode::new(
             NodeInner::Computed(inner),
@@ -119,14 +117,11 @@ impl super::ReactiveSystem {
                 .get(node)
                 .expect("Computed accessed after cleanup");
             match &n.inner {
-                NodeInner::Computed(inner) => {
-                    let guard = inner.borrow();
-                    guard
-                        .value_any()
-                        .downcast_ref::<T>()
-                        .expect("Computed type mismatch")
-                        .clone()
-                }
+                NodeInner::Computed(inner) => inner
+                    .value_any()
+                    .downcast_ref::<T>()
+                    .expect("Computed type mismatch")
+                    .clone(),
                 _ => panic!("Node is not a Computed"),
             }
         };

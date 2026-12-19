@@ -62,13 +62,13 @@ pub trait ComputedOps {
 }
 
 /// Computed node without equality check (always dirty after update)
-pub struct ComputedNodeInner<T> {
+pub struct ComputedNodeInner<T, F> {
     value: Option<T>,
-    getter: Box<dyn Fn(Option<T>) -> T + 'static>,
+    getter: F,
 }
 
-impl<T: 'static> ComputedNodeInner<T> {
-    pub fn new(getter: Box<dyn Fn(Option<T>) -> T + 'static>) -> Self {
+impl<T: 'static, F: Fn(Option<T>) -> T + 'static> ComputedNodeInner<T, F> {
+    pub fn new(getter: F) -> Self {
         Self {
             value: None,
             getter,
@@ -76,7 +76,7 @@ impl<T: 'static> ComputedNodeInner<T> {
     }
 }
 
-impl<T: 'static> ComputedOps for ComputedNodeInner<T> {
+impl<T: 'static, F: Fn(Option<T>) -> T + 'static> ComputedOps for ComputedNodeInner<T, F> {
     #[inline]
     fn update(&mut self) -> bool {
         self.value = Some((self.getter)(self.value.take()));
@@ -90,47 +90,32 @@ impl<T: 'static> ComputedOps for ComputedNodeInner<T> {
 }
 
 /// Memo node with equality check (only dirty if value changed)
-pub struct MemoNodeInner<T: PartialEq> {
-    prev: Option<T>,
-    curr: Option<T>,
-    getter: Box<dyn Fn() -> T + 'static>,
+pub struct MemoNodeInner<T: PartialEq, F> {
+    value: Option<T>,
+    getter: F,
 }
 
-impl<T: PartialEq + 'static> MemoNodeInner<T> {
-    pub fn new(getter: Box<dyn Fn() -> T + 'static>) -> Self {
+impl<T: PartialEq + 'static, F: Fn() -> T + 'static> MemoNodeInner<T, F> {
+    pub fn new(getter: F) -> Self {
         Self {
-            prev: None,
-            curr: None,
+            value: None,
             getter,
         }
     }
 
+    #[inline]
     pub fn value(&self) -> &T {
-        self.curr.as_ref().or(self.prev.as_ref()).unwrap()
+        self.value.as_ref().unwrap()
     }
 }
 
-impl<T: PartialEq + 'static> ComputedOps for MemoNodeInner<T> {
+impl<T: PartialEq + 'static, F: Fn() -> T + 'static> ComputedOps for MemoNodeInner<T, F> {
     #[inline]
     fn update(&mut self) -> bool {
         let new_value = (self.getter)();
-        match (&self.prev, &self.curr) {
-            (None, None) | (None, Some(_)) => {
-                self.prev = self.curr.take();
-                self.curr = Some(new_value);
-            }
-            (Some(_), None) => {
-                self.curr = Some(new_value);
-            }
-            (Some(_), Some(_)) => {
-                std::mem::swap(&mut self.prev, &mut self.curr);
-                self.curr = Some(new_value);
-            }
-        }
-        match (&self.prev, &self.curr) {
-            (Some(prev_val), Some(curr_val)) => prev_val != curr_val,
-            _ => false,
-        }
+        let changed = self.value.as_ref().is_some_and(|prev| prev != &new_value);
+        self.value = Some(new_value);
+        changed
     }
 
     #[inline]
@@ -212,12 +197,12 @@ impl SignalNode {
 }
 
 pub struct EffectNode {
-    pub effect: Box<RefCell<dyn FnMut()>>,
+    pub effect: Box<dyn FnMut()>,
 }
 
 pub enum NodeInner {
     Effect(EffectNode),
-    Computed(Box<RefCell<dyn ComputedOps>>),
+    Computed(Box<dyn ComputedOps>),
     Signal(SignalNode),
     None,
 }
@@ -304,7 +289,7 @@ impl ReactiveNode {
     /// when the closure is already swapped out (re-entrant run) or the node
     /// is not an effect — callers treat it as "skip; the in-flight run
     /// settles the state".
-    pub(crate) fn take_effect(&mut self) -> Option<Box<RefCell<dyn FnMut()>>> {
+    pub(crate) fn take_effect(&mut self) -> Option<Box<dyn FnMut()>> {
         match std::mem::replace(&mut self.inner, NodeInner::None) {
             NodeInner::Effect(EffectNode { effect }) => Some(effect),
             NodeInner::None => None,
@@ -317,7 +302,7 @@ impl ReactiveNode {
 
     /// Swap the computed getter storage out, leaving `NodeInner::None`.
     /// Same contract as `take_effect`.
-    pub(crate) fn take_computed(&mut self) -> Option<Box<RefCell<dyn ComputedOps>>> {
+    pub(crate) fn take_computed(&mut self) -> Option<Box<dyn ComputedOps>> {
         match std::mem::replace(&mut self.inner, NodeInner::None) {
             NodeInner::Computed(inner) => Some(inner),
             other => {

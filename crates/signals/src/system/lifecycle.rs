@@ -53,7 +53,7 @@ impl super::ReactiveSystem {
     }
 
     pub fn update_computed_inner(this: &ReactiveSystemRef<Self>, node: NodeKey) -> bool {
-        let (prev_sub, taken) = {
+        let (prev_sub, mut taken) = {
             let mut sys = this.borrow_mut();
             sys.cycle += 1;
             let prev_sub = sys.set_active_sub(Some(node));
@@ -75,8 +75,8 @@ impl super::ReactiveSystem {
             (prev_sub, taken)
         };
 
-        let dirty = match &taken {
-            Some(inner) => inner.borrow_mut().update(),
+        let dirty = match &mut taken {
+            Some(inner) => inner.update(),
             None => false,
         };
 

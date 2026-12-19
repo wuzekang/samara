@@ -68,10 +68,10 @@ impl ReactiveSystem {
     }
 }
 
-/// Shared, borrow-checked handle to the reactive system.
+/// Borrow-checked handle to the thread-local reactive system.
 ///
-/// One `Rc<RefCell<_>>` per thread (see `runtime::REACTIVE_SYSTEM`).
+/// One `RefCell<_>` per thread (see `runtime::REACTIVE_SYSTEM`).
 /// All borrows are statement- or phase-scoped; user callbacks (effect
 /// bodies, getters, update fns) must only run while NO borrow is held,
 /// so user code re-enters the system sequentially instead of aliasing it.
-pub type ReactiveSystemRef<T> = Rc<RefCell<T>>;
+pub type ReactiveSystemRef<T> = RefCell<T>;

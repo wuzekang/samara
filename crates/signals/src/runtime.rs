@@ -1,7 +1,6 @@
 use crate::system::ReactiveSystemRef;
 use crate::types::{Location, RefCell};
 use crate::{NodeKey, system::ReactiveSystem};
-use std::rc::Rc;
 
 pub mod executor;
 
@@ -16,7 +15,7 @@ pub struct ReactiveRuntime {
 impl ReactiveRuntime {
     pub fn new() -> Self {
         Self {
-            inner: Rc::new(RefCell::new(ReactiveSystem::new())),
+            inner: RefCell::new(ReactiveSystem::new()),
         }
     }
 
