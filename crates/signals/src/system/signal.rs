@@ -2,7 +2,7 @@ use crate::system::ReactiveSystemRef;
 use crate::types::Location;
 use crate::{
     flags::ReactiveFlags,
-    types::{NodeIdx, NodeInner, NodeKey, SignalNode},
+    types::{NodeIdx, NodeInner, NodeKey, SignalNode, SignalStorage},
 };
 
 impl super::ReactiveSystem {
@@ -11,17 +11,36 @@ impl super::ReactiveSystem {
         use crate::types::BorrowState;
         use std::cell::Cell;
         let parent = self.current_scope.get();
+        let sig_idx = self.signals.insert(SignalNode {
+            value: SignalStorage::new(initial),
+            borrow_state: Cell::new(BorrowState::UNUSED),
+        });
         let (idx, key) = self.nodes.insert(
-            NodeInner::Signal(SignalNode {
-                value: Box::new(initial),
-                borrow_state: Cell::new(BorrowState::UNUSED),
-            }),
+            NodeInner::Signal(sig_idx),
             ReactiveFlags::MUTABLE,
             Some(parent),
             caller,
         );
         self.link_child(idx);
         key
+    }
+
+    /// Get a shared reference to a signal from node key
+    #[inline]
+    pub fn signal_ref(&self, node: NodeKey) -> &SignalNode {
+        let idx = self
+            .nodes
+            .resolve(node)
+            .expect("Signal accessed after cleanup");
+        self.signal_ref_by_idx(idx)
+    }
+
+    #[inline]
+    fn signal_ref_by_idx(&self, idx: NodeIdx) -> &SignalNode {
+        let NodeInner::Signal(sig_idx) = *self.nodes.inner(idx) else {
+            panic!("Node is not a Signal");
+        };
+        self.signals.get(sig_idx)
     }
 
     /// Get a signal from node key
@@ -35,11 +54,11 @@ impl super::ReactiveSystem {
     }
 
     #[inline]
-    fn signal_by_idx(&mut self, idx: NodeIdx) -> &mut SignalNode {
-        let NodeInner::Signal(signal) = self.nodes.inner_mut(idx) else {
+    fn signal_by_idx(&self, idx: NodeIdx) -> &mut SignalNode {
+        let NodeInner::Signal(sig_idx) = *self.nodes.inner(idx) else {
             panic!("Node is not a Signal");
         };
-        signal
+        self.signals.get_mut(sig_idx)
     }
 
     /// Track a signal access for reactive dependencies
@@ -83,7 +102,7 @@ impl super::ReactiveSystem {
     /// Get a signal value (without tracking)
     #[inline]
     pub fn signal_get<T: 'static + Clone>(&mut self, node: NodeKey) -> T {
-        let signal = self.signal(node);
+        let signal = self.signal_ref(node);
         signal.borrow_read_check();
         let value = signal
             .value
@@ -104,7 +123,7 @@ impl super::ReactiveSystem {
             .resolve(node)
             .expect("Signal accessed after cleanup");
         self.signal_track_idx(idx);
-        let signal = self.signal_by_idx(idx);
+        let signal = self.signal_ref_by_idx(idx);
         signal.borrow_read_check();
         let value = signal
             .value
@@ -143,15 +162,29 @@ impl super::ReactiveSystem {
     /// Set a signal value WITHOUT notifying subscribers: dependents keep
     /// their stale results until something else invalidates them. Meant for
     /// internal bookkeeping that must not trigger effects.
+    #[inline]
     pub fn signal_set_silent<T: 'static>(this: &ReactiveSystemRef<Self>, node: NodeKey, value: T) {
         let mut sys = this.borrow_mut();
         let signal = sys.signal(node);
-        signal.borrow_write_check();
-        *signal
-            .value
-            .downcast_mut::<T>()
-            .expect("Signal type mismatch") = value;
-        signal.release_write();
+        if std::mem::needs_drop::<T>() {
+            signal.borrow_write_check();
+            let old = std::mem::replace(
+                signal
+                    .value
+                    .downcast_mut::<T>()
+                    .expect("Signal type mismatch"),
+                value,
+            );
+            signal.release_write();
+            drop(sys);
+            drop(old);
+        } else {
+            signal.check_unborrowed_for_write();
+            *signal
+                .value
+                .downcast_mut::<T>()
+                .expect("Signal type mismatch") = value;
+        }
     }
 
     /// Set a signal value
@@ -164,12 +197,70 @@ impl super::ReactiveSystem {
                 .resolve(node)
                 .expect("Signal accessed after cleanup");
             let signal = sys.signal_by_idx(idx);
-            signal.borrow_write_check();
+            if std::mem::needs_drop::<T>() {
+                signal.borrow_write_check();
+                let old = std::mem::replace(
+                    signal
+                        .value
+                        .downcast_mut::<T>()
+                        .expect("Signal type mismatch"),
+                    value,
+                );
+                signal.release_write();
+                drop(sys);
+                drop(old);
+                let mut sys = this.borrow_mut();
+                let Some(idx) = sys.nodes.resolve(node) else {
+                    return;
+                };
+                let hot = sys.nodes.hot_mut(idx);
+                hot.flags = ReactiveFlags::MUTABLE | ReactiveFlags::DIRTY;
+                if let Some(subs) = hot.subs {
+                    let inner_write = sys.run_depth > 0;
+                    sys.propagate(subs, inner_write);
+                    sys.batch_depth == 0
+                } else {
+                    false
+                }
+            } else {
+                signal.check_unborrowed_for_write();
+                *signal
+                    .value
+                    .downcast_mut::<T>()
+                    .expect("Signal type mismatch") = value;
+
+                let hot = sys.nodes.hot_mut(idx);
+                hot.flags = ReactiveFlags::MUTABLE | ReactiveFlags::DIRTY;
+                if let Some(subs) = hot.subs {
+                    let inner_write = sys.run_depth > 0;
+                    sys.propagate(subs, inner_write);
+                    sys.batch_depth == 0
+                } else {
+                    false
+                }
+            }
+        };
+        if should_flush {
+            Self::flush(this);
+        }
+    }
+
+    /// Non-reentrant in-place addition for `Signal<i32>` (`AddAssign<i32>`):
+    /// avoids `Box::new(())` swap and second `resolve`.
+    #[inline]
+    pub fn signal_add_assign_i32(this: &ReactiveSystemRef<Self>, node: NodeKey, rhs: i32) {
+        let should_flush = {
+            let mut sys = this.borrow_mut();
+            let idx = sys
+                .nodes
+                .resolve(node)
+                .expect("Signal accessed after cleanup");
+            let signal = sys.signal_by_idx(idx);
+            signal.check_unborrowed_for_write();
             *signal
                 .value
-                .downcast_mut::<T>()
-                .expect("Signal type mismatch") = value;
-            signal.release_write();
+                .downcast_mut::<i32>()
+                .expect("Signal type mismatch") += rhs;
 
             let hot = sys.nodes.hot_mut(idx);
             hot.flags = ReactiveFlags::MUTABLE | ReactiveFlags::DIRTY;
@@ -201,7 +292,7 @@ impl super::ReactiveSystem {
             let mut sys = this.borrow_mut();
             let signal = sys.signal(node);
             signal.borrow_write_check();
-            std::mem::replace(&mut signal.value, Box::new(()))
+            std::mem::replace(&mut signal.value, SignalStorage::empty())
         };
 
         let slot = taken.downcast_mut::<T>().expect("Signal type mismatch");
@@ -236,24 +327,24 @@ impl super::ReactiveSystem {
     /// Check if a read borrow is allowed, panic if not
     #[inline]
     pub fn signal_borrow_read_check(&mut self, node: NodeKey) {
-        self.signal(node).borrow_read_check();
+        self.signal_ref(node).borrow_read_check();
     }
 
     /// Check if a write borrow is allowed, panic if not
     #[inline]
     pub fn signal_borrow_write_check(&mut self, node: NodeKey) {
-        self.signal(node).borrow_write_check();
+        self.signal_ref(node).borrow_write_check();
     }
 
     /// Release a read borrow
     #[inline]
     pub fn signal_release_read(&mut self, node: NodeKey) {
-        self.signal(node).release_read();
+        self.signal_ref(node).release_read();
     }
 
     /// Release a write borrow
     #[inline]
     pub fn signal_release_write(&mut self, node: NodeKey) {
-        self.signal(node).release_write();
+        self.signal_ref(node).release_write();
     }
 }

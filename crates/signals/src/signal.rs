@@ -30,16 +30,19 @@ impl<T> Clone for Signal<T> {
 impl<T> Copy for Signal<T> {}
 
 impl AddAssign<i32> for Signal<i32> {
+    #[inline]
     fn add_assign(&mut self, rhs: i32) {
-        self.update(|value| *value += rhs);
+        REACTIVE_SYSTEM.with(|ctx| ctx.signal_add_assign_i32(self.node, rhs));
     }
 }
 
 impl<T: 'static + Clone> Signal<T> {
+    #[inline]
     pub fn get(&self) -> T {
         REACTIVE_SYSTEM.with(|ctx| ctx.signal_get_tracked::<T>(self.node))
     }
 
+    #[inline]
     pub fn get_untracked(&self) -> T {
         REACTIVE_SYSTEM.with(|ctx| ctx.signal_get::<T>(self.node))
     }
@@ -71,12 +74,14 @@ impl<T: 'static> Signal<T> {
         REACTIVE_SYSTEM.with(|ctx| ctx.node_exists(self.node))
     }
 
+    #[inline]
     pub fn set(&self, value: T) {
         REACTIVE_SYSTEM.with(move |ctx| ctx.signal_set::<T>(self.node, value));
     }
 
     /// Overwrite the value WITHOUT notifying subscribers. Dependents keep
     /// stale results until something else invalidates them.
+    #[inline]
     pub fn set_silent(&self, value: T) {
         REACTIVE_SYSTEM.with(move |ctx| ctx.signal_set_silent::<T>(self.node, value));
     }

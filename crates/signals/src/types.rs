@@ -1,9 +1,17 @@
-use std::{any::Any, cell::Cell, fmt::Debug};
+use std::{
+    any::TypeId,
+    cell::Cell,
+    fmt::Debug,
+    mem::{MaybeUninit, align_of, size_of},
+    ptr,
+};
 
 mod arena;
 mod refcell;
 
-pub use crate::types::arena::{Link, LinkArena, LinkKey, NodeIdx, NodeKey, NodeStore};
+pub use crate::types::arena::{
+    Link, LinkArena, LinkKey, NodeIdx, NodeKey, NodeStore, SignalArena, SignalIdx,
+};
 
 /// Zero-sized marker that pins a reactive handle to the thread that created it.
 ///
@@ -48,13 +56,12 @@ pub use crate::types::arena::{Link, LinkArena, LinkKey, NodeIdx, NodeKey, NodeSt
 /// ```
 pub(crate) type Local = std::marker::PhantomData<*const ()>;
 
-/// Trait for type-erased derived node operations
+/// Trait for type-erased derived node operations.
 pub trait ComputedOps {
     fn update(&mut self) -> bool;
     /// Returns raw pointer to the cached value and its `TypeId` in a single
     /// vtable call; panics on a never-evaluated node.
-    /// Entry points must run `computed_ensure_fresh` first.
-    fn value_ptr(&self) -> (*const (), std::any::TypeId);
+    fn value_ptr(&self) -> (*const (), TypeId);
 }
 
 /// Computed node without equality check (always dirty after update)
@@ -80,10 +87,10 @@ impl<T: 'static, F: Fn(Option<T>) -> T + 'static> ComputedOps for ComputedNodeIn
     }
 
     #[inline]
-    fn value_ptr(&self) -> (*const (), std::any::TypeId) {
+    fn value_ptr(&self) -> (*const (), TypeId) {
         (
             self.value.as_ref().unwrap() as *const T as *const (),
-            std::any::TypeId::of::<T>(),
+            TypeId::of::<T>(),
         )
     }
 }
@@ -101,11 +108,6 @@ impl<T: PartialEq + 'static, F: Fn() -> T + 'static> MemoNodeInner<T, F> {
             getter,
         }
     }
-
-    #[inline]
-    pub fn value(&self) -> &T {
-        self.value.as_ref().unwrap()
-    }
 }
 
 impl<T: PartialEq + 'static, F: Fn() -> T + 'static> ComputedOps for MemoNodeInner<T, F> {
@@ -118,11 +120,116 @@ impl<T: PartialEq + 'static, F: Fn() -> T + 'static> ComputedOps for MemoNodeInn
     }
 
     #[inline]
-    fn value_ptr(&self) -> (*const (), std::any::TypeId) {
+    fn value_ptr(&self) -> (*const (), TypeId) {
         (
-            self.value() as *const T as *const (),
-            std::any::TypeId::of::<T>(),
+            self.value.as_ref().unwrap() as *const T as *const (),
+            TypeId::of::<T>(),
         )
+    }
+}
+
+const INLINE_CAP: usize = 16;
+const INLINE_ALIGN: usize = 8;
+
+#[repr(C, align(8))]
+struct InlineBuf([MaybeUninit<u8>; INLINE_CAP]);
+
+/// Inline-first type-erased storage for `Signal<T>`.
+///
+/// Values with `size_of::<T>() <= 16` and `align_of::<T>() <= 8` are stored
+/// directly inside `buf` with zero heap allocation, zero pointer indirection,
+/// and zero virtual dispatch on reads/writes. Larger or over-aligned values
+/// spill to a heap `Box<T>` whose raw pointer sits in `buf`.
+pub struct SignalStorage {
+    type_id: TypeId,
+    drop_fn: Option<unsafe fn(*mut u8)>,
+    buf: InlineBuf,
+}
+
+impl SignalStorage {
+    #[inline(always)]
+    const fn is_inline<T>() -> bool {
+        size_of::<T>() <= INLINE_CAP && align_of::<T>() <= INLINE_ALIGN
+    }
+
+    /// Zero-cost empty placeholder used while swapping out a signal's value
+    /// across re-entrant `with`/`update` callbacks.
+    #[inline(always)]
+    pub fn empty() -> Self {
+        Self {
+            type_id: TypeId::of::<()>(),
+            drop_fn: None,
+            buf: InlineBuf([MaybeUninit::uninit(); INLINE_CAP]),
+        }
+    }
+
+    #[inline]
+    pub fn new<T: 'static>(value: T) -> Self {
+        let mut buf = InlineBuf([MaybeUninit::uninit(); INLINE_CAP]);
+        let drop_fn: Option<unsafe fn(*mut u8)> = if Self::is_inline::<T>() {
+            unsafe {
+                (buf.0.as_mut_ptr() as *mut T).write(value);
+            }
+            if std::mem::needs_drop::<T>() {
+                unsafe fn drop_inline<T>(p: *mut u8) {
+                    unsafe { ptr::drop_in_place(p as *mut T) };
+                }
+                Some(drop_inline::<T>)
+            } else {
+                None
+            }
+        } else {
+            let raw = Box::into_raw(Box::new(value));
+            unsafe {
+                (buf.0.as_mut_ptr() as *mut *mut T).write(raw);
+            }
+            unsafe fn drop_boxed<T>(p: *mut u8) {
+                let raw = unsafe { *(p as *mut *mut T) };
+                drop(unsafe { Box::from_raw(raw) });
+            }
+            Some(drop_boxed::<T>)
+        };
+
+        Self {
+            type_id: TypeId::of::<T>(),
+            drop_fn,
+            buf,
+        }
+    }
+
+    #[inline(always)]
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        if self.type_id != TypeId::of::<T>() {
+            return None;
+        }
+        if Self::is_inline::<T>() {
+            Some(unsafe { &*(self.buf.0.as_ptr() as *const T) })
+        } else {
+            let raw = unsafe { *(self.buf.0.as_ptr() as *const *mut T) };
+            Some(unsafe { &*raw })
+        }
+    }
+
+    #[inline(always)]
+    pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        if self.type_id != TypeId::of::<T>() {
+            return None;
+        }
+        if Self::is_inline::<T>() {
+            Some(unsafe { &mut *(self.buf.0.as_mut_ptr() as *mut T) })
+        } else {
+            let raw = unsafe { *(self.buf.0.as_mut_ptr() as *mut *mut T) };
+            Some(unsafe { &mut *raw })
+        }
+    }
+}
+
+impl Drop for SignalStorage {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.drop_fn {
+            unsafe { drop_fn(self.buf.0.as_mut_ptr() as *mut u8) };
+        }
     }
 }
 
@@ -137,7 +244,7 @@ impl BorrowState {
 }
 
 pub struct SignalNode {
-    pub value: Box<dyn Any>,
+    pub value: SignalStorage,
     pub borrow_state: Cell<BorrowState>,
 }
 
@@ -150,6 +257,19 @@ impl SignalNode {
             panic!("Cannot borrow signal as readable while already borrowed as writable");
         }
         self.borrow_state.set(BorrowState(state + 1));
+    }
+
+    /// Check that the signal is currently unborrowed (for non-reentrant
+    /// in-place mutations on `!needs_drop::<T>()` types where no user code runs).
+    #[inline]
+    pub fn check_unborrowed_for_write(&self) {
+        let state = self.borrow_state.get().0;
+        if state > 0 {
+            panic!("Cannot borrow signal as writable while already borrowed as readable");
+        }
+        if state < 0 {
+            panic!("Cannot have multiple write guards to the same signal");
+        }
     }
 
     /// Check if a write borrow is allowed, panic if not
@@ -192,7 +312,7 @@ pub struct EffectNode {
 pub enum NodeInner {
     Effect(EffectNode),
     Computed(Box<dyn ComputedOps>),
-    Signal(SignalNode),
+    Signal(SignalIdx),
     None,
 }
 

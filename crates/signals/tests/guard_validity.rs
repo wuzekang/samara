@@ -76,3 +76,17 @@ fn test_guard_valid_outlives_scope() {
     let signal = s.borrow().unwrap();
     assert_eq!(*signal.read() + 1, 2);
 }
+
+#[test]
+fn test_read_guard_stable_across_signal_arena_growth() {
+    scope(|| {
+        let s = signal(42i32);
+        let g = s.read();
+        let r: &i32 = &*g;
+        // Allocate enough signals to force multiple arena pages/Vec growth.
+        for i in 0..200 {
+            let _ = signal(i);
+        }
+        assert_eq!(*r, 42);
+    });
+}

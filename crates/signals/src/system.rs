@@ -1,5 +1,6 @@
 use crate::types::{
-    LinkArena, LinkKey, NodeIdx, NodeInner, NodeKey, NodeStore, ReactiveFlags, RefCell, caller,
+    LinkArena, LinkKey, NodeIdx, NodeInner, NodeKey, NodeStore, ReactiveFlags, RefCell,
+    SignalArena, caller,
 };
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
@@ -31,6 +32,8 @@ pub struct ReactiveSystem {
     pub nodes: NodeStore,
     pub links: LinkArena,
     #[cfg_attr(feature = "serde", serde(skip))]
+    pub signals: SignalArena,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub cleanups: HashMap<NodeIdx, Vec<Box<dyn FnOnce()>>>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub contexts: HashMap<NodeIdx, HashMap<std::any::TypeId, Rc<dyn std::any::Any>>>,
@@ -58,6 +61,7 @@ impl ReactiveSystem {
             current_scope: Cell::new(root),
             nodes,
             links,
+            signals: SignalArena::default(),
             cleanups: HashMap::new(),
             contexts: HashMap::new(),
         }

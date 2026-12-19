@@ -1,3 +1,4 @@
+use std::cell::UnsafeCell;
 use std::num::NonZeroU32;
 use std::ops::{Index, IndexMut};
 
@@ -27,6 +28,113 @@ impl LinkKey {
     #[inline(always)]
     pub(crate) fn index(self) -> usize {
         (self.0.get() - 1) as usize
+    }
+}
+
+/// Compact 32-bit signal payload index (4 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SignalIdx(NonZeroU32);
+
+impl SignalIdx {
+    #[inline(always)]
+    fn from_index(idx: usize) -> Self {
+        debug_assert!(idx < u32::MAX as usize);
+        Self(unsafe { NonZeroU32::new_unchecked((idx as u32) + 1) })
+    }
+
+    #[inline(always)]
+    pub(crate) fn index(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+}
+
+const SIGNAL_CHUNK_SHIFT: usize = 6;
+const SIGNAL_CHUNK_SIZE: usize = 1 << SIGNAL_CHUNK_SHIFT; // 64 signals per page
+const SIGNAL_CHUNK_MASK: usize = SIGNAL_CHUNK_SIZE - 1;
+
+/// Paged, address-stable arena for `SignalNode` payloads.
+///
+/// - Keeps `NodeInner` at 24 bytes so inline signal storage never bloats
+///   `Memo`/`Effect` slots.
+/// - Allocates in fixed-address 64-slot `Box` pages so creating new signals
+///   never moves existing inline values (references returned by
+///   `SignalReadGuard::deref` stay valid across arena growth).
+/// - Wraps each slot in `UnsafeCell` so concurrent `SignalReadGuard` derefs
+///   never create invalidating `&mut` borrows over sibling slots (Miri-clean).
+#[derive(Default)]
+pub struct SignalArena {
+    chunks: Vec<Box<[UnsafeCell<Option<crate::types::SignalNode>>; SIGNAL_CHUNK_SIZE]>>,
+    next_slot: usize,
+    free: Vec<SignalIdx>,
+}
+
+impl SignalArena {
+    #[inline]
+    fn slot_ptr(&self, idx: SignalIdx) -> *mut Option<crate::types::SignalNode> {
+        let i = idx.index();
+        let chunk = i >> SIGNAL_CHUNK_SHIFT;
+        let offset = i & SIGNAL_CHUNK_MASK;
+        // SAFETY: `idx` was allocated by `insert` so `chunk < chunks.len()`.
+        unsafe {
+            self.chunks
+                .get_unchecked(chunk)
+                .get_unchecked(offset)
+                .get()
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, node: crate::types::SignalNode) -> SignalIdx {
+        if let Some(idx) = self.free.pop() {
+            // SAFETY: slot is on the free list so no live handle/guard references it.
+            unsafe {
+                *self.slot_ptr(idx) = Some(node);
+            }
+            idx
+        } else {
+            let i = self.next_slot;
+            let chunk = i >> SIGNAL_CHUNK_SHIFT;
+            if chunk == self.chunks.len() {
+                let page: Box<[UnsafeCell<Option<crate::types::SignalNode>>; SIGNAL_CHUNK_SIZE]> =
+                    Box::new(std::array::from_fn(|_| UnsafeCell::new(None)));
+                self.chunks.push(page);
+            }
+            self.next_slot = i + 1;
+            let idx = SignalIdx::from_index(i);
+            // SAFETY: fresh slot, no existing references.
+            unsafe {
+                *self.slot_ptr(idx) = Some(node);
+            }
+            idx
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, idx: SignalIdx) {
+        let ptr = self.slot_ptr(idx);
+        debug_assert!(unsafe { (*ptr).is_some() }, "double remove on SignalIdx");
+        unsafe {
+            *ptr = None;
+        }
+        self.free.push(idx);
+    }
+
+    /// Shared reference to a live signal slot (used by `SignalReadGuard` and
+    /// read paths so multiple concurrent read guards never invalidate each other).
+    #[inline(always)]
+    pub fn get(&self, idx: SignalIdx) -> &crate::types::SignalNode {
+        let ptr = self.slot_ptr(idx);
+        debug_assert!(unsafe { (*ptr).is_some() }, "stale SignalIdx");
+        unsafe { (*ptr).as_ref().unwrap_unchecked() }
+    }
+
+    /// Exclusive reference to a live signal slot. Callers must enforce
+    /// single-writer discipline via `SignalNode::borrow_state`.
+    #[inline(always)]
+    pub fn get_mut(&self, idx: SignalIdx) -> &mut crate::types::SignalNode {
+        let ptr = self.slot_ptr(idx);
+        debug_assert!(unsafe { (*ptr).is_some() }, "stale SignalIdx");
+        unsafe { (*ptr).as_mut().unwrap_unchecked() }
     }
 }
 
@@ -331,19 +439,20 @@ impl NodeStore {
     }
 
     #[inline]
-    pub fn remove(&mut self, idx: NodeIdx) {
+    pub fn remove(&mut self, idx: NodeIdx) -> NodeInner {
         let i = idx.index();
         debug_assert!(self.gens[i] & 1 == 1, "double remove on NodeIdx");
         // Advance odd (live) generation to even (dead).
         self.gens[i] = self.gens[i].wrapping_add(1);
         self.hot[i] = NodeHot::EMPTY;
-        self.inners[i] = NodeInner::None;
+        let old_inner = std::mem::replace(&mut self.inners[i], NodeInner::None);
         self.cold[i].parent = None;
         self.cold[i].child = None;
         self.cold[i].next = None;
         self.cold[i].prev = None;
         self.free.push(idx);
         self.len -= 1;
+        old_inner
     }
 
     #[inline(always)]

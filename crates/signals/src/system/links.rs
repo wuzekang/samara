@@ -38,8 +38,7 @@ impl super::ReactiveSystem {
     /// Create a link between a dependency and a subscriber
     #[inline]
     pub fn link(&mut self, dep: NodeIdx, sub: NodeIdx, version: u32) {
-        let sub_hot = *self.nodes.hot(sub);
-        let prev_dep = sub_hot.deps_tail;
+        let prev_dep = self.nodes.hot(sub).deps_tail;
         if let Some(prev_dep) = prev_dep
             && self.links[prev_dep].dep_idx() == dep
         {
@@ -48,7 +47,7 @@ impl super::ReactiveSystem {
         let next_dep = if let Some(prev_dep) = prev_dep {
             self.links[prev_dep].next_dep
         } else {
-            sub_hot.deps
+            self.nodes.hot(sub).deps
         };
         if let Some(next_dep) = next_dep
             && self.links[next_dep].dep_idx() == dep

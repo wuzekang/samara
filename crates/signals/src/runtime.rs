@@ -160,8 +160,8 @@ impl ReactiveRuntime {
     /// it on every access and must not hold it across scope disposal.
     #[inline]
     pub fn signal_value_ref<T: 'static>(&self, node: NodeKey) -> *const T {
-        let mut sys = self.inner.borrow_mut();
-        sys.signal(node)
+        let sys = self.inner.borrow();
+        sys.signal_ref(node)
             .value
             .downcast_ref::<T>()
             .map(|v| v as *const T)
@@ -216,16 +216,22 @@ impl ReactiveRuntime {
         sys.nodes.cold(idx).caller
     }
 
+    #[inline]
     pub fn signal_set<T: 'static>(&self, node: NodeKey, value: T) {
         ReactiveSystem::signal_set(&self.inner, node, value);
+    }
+
+    #[inline]
+    pub fn signal_add_assign_i32(&self, node: NodeKey, rhs: i32) {
+        ReactiveSystem::signal_add_assign_i32(&self.inner, node, rhs);
     }
 
     /// Run `f` on a shared reference to the value, optionally tracking it as a
     /// dependency.
     ///
-    /// The value is swapped out for a ZST placeholder so `f` runs with no
-    /// system borrow held and may re-enter the reactive system freely. A drop
-    /// guard restores the value and releases the borrow even if `f` panics.
+    /// The value is swapped out for a zero-cost empty placeholder so `f` runs
+    /// with no system borrow held and may re-enter the reactive system freely.
+    /// A drop guard restores the value and releases the borrow even if `f` panics.
     #[inline]
     pub fn signal_with<T: 'static, O>(
         &self,
@@ -237,7 +243,7 @@ impl ReactiveRuntime {
             let mut sys = self.inner.borrow_mut();
             let signal = sys.signal(node);
             signal.borrow_read_check();
-            let val = std::mem::replace(&mut signal.value, Box::new(()));
+            let val = std::mem::replace(&mut signal.value, crate::types::SignalStorage::empty());
             if tracked {
                 sys.signal_track(node);
             }
@@ -247,7 +253,7 @@ impl ReactiveRuntime {
         struct RestoreGuard<'a> {
             runtime: &'a ReactiveRuntime,
             node: NodeKey,
-            taken: Option<Box<dyn std::any::Any>>,
+            taken: Option<crate::types::SignalStorage>,
         }
         impl Drop for RestoreGuard<'_> {
             fn drop(&mut self) {

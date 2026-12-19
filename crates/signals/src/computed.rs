@@ -101,11 +101,13 @@ impl<T: 'static> Computed<T> {
 }
 
 impl<T: 'static + Clone> Computed<T> {
+    #[inline]
     pub fn get(&self) -> T {
         REACTIVE_SYSTEM.with(|ctx| ctx.computed_get(self.node))
     }
 
     /// Clone and return the current value without tracking.
+    #[inline]
     pub fn get_untracked(&self) -> T {
         REACTIVE_SYSTEM.with(|ctx| ctx.computed_get_untracked(self.node))
     }

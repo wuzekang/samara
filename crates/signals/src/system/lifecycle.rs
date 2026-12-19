@@ -184,7 +184,9 @@ impl super::ReactiveSystem {
 
             self.contexts.remove(&child);
             self.cleanups.remove(&child);
-            self.nodes.remove(child);
+            if let NodeInner::Signal(sig_idx) = self.nodes.remove(child) {
+                self.signals.remove(sig_idx);
+            }
         }
 
         self.nodes.cold_mut(node).child = None;
@@ -230,7 +232,9 @@ impl super::ReactiveSystem {
         sys.unlink_child(idx);
         sys.contexts.remove(&idx);
         sys.cleanups.remove(&idx);
-        sys.nodes.remove(idx);
+        if let NodeInner::Signal(sig_idx) = sys.nodes.remove(idx) {
+            sys.signals.remove(sig_idx);
+        }
     }
 
     pub fn cleanup(this: &ReactiveSystemRef<Self>) {
