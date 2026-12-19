@@ -107,3 +107,24 @@ fn test_trigger_with_multiple_sources_then_set_second_dep() {
     src2.set(2); // 走到悬挂链接:src2 -> 已删除的临时节点
     assert_eq!(*triggers.borrow(), 3);
 }
+
+#[test]
+fn test_trigger_write_after_read_reruns_effect_once() {
+    let src = signal(1i32);
+    let triggers = Rc::new(RefCell::new(0i32));
+    let triggers_clone = triggers.clone();
+
+    let _e = effect(move || {
+        *triggers_clone.borrow_mut() += 1;
+        src.get();
+    });
+    assert_eq!(*triggers.borrow(), 1);
+
+    trigger(move || {
+        let v = src.get();
+        src.set(v + 1);
+    });
+
+    assert_eq!(src.get(), 2);
+    assert_eq!(*triggers.borrow(), 2);
+}

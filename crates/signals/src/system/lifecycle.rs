@@ -126,9 +126,11 @@ impl super::ReactiveSystem {
             }
         }
         if let Some(cleanups) = { this.borrow_mut().cleanups.remove(node) } {
+            let prev_sub = this.borrow().set_active_sub(None);
             for cleanup in cleanups.into_iter().rev() {
                 cleanup();
             }
+            this.borrow().active_sub.set(prev_sub);
         }
     }
 

@@ -20,6 +20,7 @@ type LinkMap = UnsafeSlotMap<LinkKey, Link>;
 #[derive(Default, Serialize)]
 pub struct ReactiveSystem {
     pub cycle: usize,
+    pub run_depth: usize,
     pub batch_depth: usize,
     pub notify_index: usize,
     pub queued_length: usize,

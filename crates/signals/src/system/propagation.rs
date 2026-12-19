@@ -49,7 +49,7 @@ impl super::ReactiveSystem {
     }
 
     /// Propagate changes through subscribers
-    pub fn propagate(&mut self, link: LinkKey) {
+    pub fn propagate(&mut self, link: LinkKey, inner_write: bool) {
         let mut link = link;
         let mut next = self.links[link].next_sub;
         self.stack.clear();
@@ -64,7 +64,11 @@ impl super::ReactiveSystem {
                     | ReactiveFlags::DIRTY
                     | ReactiveFlags::PENDING,
             )) {
-                sub.flags = flags | ReactiveFlags::PENDING;
+                sub.flags = if inner_write {
+                    flags | ReactiveFlags::PENDING | ReactiveFlags::RECURSED
+                } else {
+                    flags | ReactiveFlags::PENDING
+                };
             } else if !(flags.intersects(
                 ReactiveFlags::RECURSED_CHECK | ReactiveFlags::RECURSED,
             )) {

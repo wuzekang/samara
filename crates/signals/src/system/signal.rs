@@ -50,7 +50,7 @@ impl super::ReactiveSystem {
             self.update_signal(node);
             let subs = self.nodes[node].subs;
             if let Some(subs) = subs {
-                self.propagate(subs);
+                self.propagate(subs, false);
             }
         }
         let mut sub = self.active_sub.get();
@@ -99,7 +99,7 @@ impl super::ReactiveSystem {
             self.update_signal(node);
             let subs = self.nodes[node].subs;
             if let Some(subs) = subs {
-                self.propagate(subs);
+                self.propagate(subs, false);
             }
         }
         let mut sub = self.active_sub.get();
@@ -142,8 +142,13 @@ impl super::ReactiveSystem {
         };
 
         if let Some(subs) = subs {
-            this.borrow_mut().propagate(subs);
-            if this.borrow_mut().batch_depth == 0 {
+            let should_flush = {
+                let mut sys = this.borrow_mut();
+                let inner_write = sys.run_depth > 0;
+                sys.propagate(subs, inner_write);
+                sys.batch_depth == 0
+            };
+            if should_flush {
                 Self::flush(this);
             }
         }

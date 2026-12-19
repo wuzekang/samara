@@ -56,6 +56,7 @@ impl super::ReactiveSystem {
             // Set this node as current scope during effect execution
             let prev_scope = sys.current_scope.get();
             sys.current_scope.set(node);
+            sys.run_depth += 1;
 
             (prev_scope, prev_sub, node)
         };
@@ -65,6 +66,7 @@ impl super::ReactiveSystem {
 
         {
             let mut sys = this.borrow_mut();
+            sys.run_depth -= 1;
             sys.current_scope.set(prev_scope);
             sys.active_sub.set(prev_sub);
             if let Some(n) = sys.nodes.get_mut(node) {
@@ -205,6 +207,7 @@ impl super::ReactiveSystem {
                 // Set this node as current scope during effect execution
                 let prev_scope = sys.current_scope.get();
                 sys.current_scope.set(node);
+                sys.run_depth += 1;
                 (taken, prev_scope, prev_sub)
             };
 
@@ -216,6 +219,7 @@ impl super::ReactiveSystem {
             // Restore previous scope
             {
                 let mut sys = this.borrow_mut();
+                sys.run_depth -= 1;
                 sys.current_scope.set(prev_scope);
                 sys.active_sub.set(prev_sub);
                 if let Some(n) = sys.nodes.get_mut(node) {
@@ -262,40 +266,56 @@ impl super::ReactiveSystem {
 
     /// Trigger a reactive function
     pub fn trigger<F: Fn() + 'static>(this: &ReactiveSystemRef<Self>, f: F, caller: Location) {
-        // Create a temporary subscriber node
-        let parent = this.borrow().current_scope.get();
-        let sub = this.borrow_mut().nodes.insert(ReactiveNode::new(
-            NodeInner::None,
-            ReactiveFlags::WATCHING,
-            Some(parent),
-            caller,
-        ));
+        // Create a temporary subscriber node. RECURSED_CHECK marks this sub as
+        // mid-run (like an executing effect), so writes inside `f` to already-read
+        // deps take the recursed-write path instead of notify-queueing this
+        // non-effect node. Batching defers those writes' flush so `f`'s reads
+        // and writes settle as one atomic change set.
+        let (sub, prev_sub) = {
+            let mut sys = this.borrow_mut();
+            let parent = sys.current_scope.get();
+            let sub = sys.nodes.insert(ReactiveNode::new(
+                NodeInner::None,
+                ReactiveFlags::WATCHING | ReactiveFlags::RECURSED_CHECK,
+                Some(parent),
+                caller,
+            ));
+            let prev_sub = sys.set_active_sub(Some(sub));
+            sys.batch_depth += 1;
+            (sub, prev_sub)
+        };
 
-        let prev_sub = this.borrow_mut().set_active_sub(Some(sub));
         f();
-        this.borrow_mut().active_sub.set(prev_sub);
 
-        // Unlink all dependencies
-        let mut current = this.borrow().nodes[sub].deps;
-        while let Some(link_key) = current {
-            let Link { dep, next_dep, .. } = this.borrow().links[link_key];
-            current = next_dep;
-            this.borrow_mut().unlink(link_key);
+        let should_flush = {
+            let mut sys = this.borrow_mut();
+            sys.active_sub.set(prev_sub);
+            let inner_write = sys.run_depth > 0;
 
-            let subs = this.borrow().nodes[dep].subs;
-            if let Some(subs) = subs {
-                this.borrow_mut().nodes[sub].flags = ReactiveFlags::NONE;
-                this.borrow_mut().propagate(subs);
-                this.borrow_mut().shallow_propagate(subs);
+            // Unlink all dependencies
+            let mut current = sys.nodes[sub].deps;
+            while let Some(link_key) = current {
+                let Link { dep, next_dep, .. } = sys.links[link_key];
+                current = next_dep;
+                sys.unlink(link_key);
+
+                let subs = sys.nodes[dep].subs;
+                if let Some(subs) = subs {
+                    sys.nodes[sub].flags = ReactiveFlags::NONE;
+                    sys.propagate(subs, inner_write);
+                    sys.shallow_propagate(subs);
+                }
             }
-        }
 
-        if this.borrow().batch_depth == 0 {
+            // Remove the temporary node before flushing
+            sys.nodes.remove(sub);
+            sys.batch_depth -= 1;
+            sys.batch_depth == 0
+        };
+
+        if should_flush {
             Self::flush(this);
         }
-
-        // Remove the temporary node
-        this.borrow_mut().nodes.remove(sub);
     }
 
     /// Set the active subscriber
