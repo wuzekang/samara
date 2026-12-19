@@ -1,281 +1,124 @@
-# alien-signals (Rust)
+# samara-signals
 
-A high-performance, push-pull based reactive signals library for Rust. This is the Rust implementation of [alien-signals](https://github.com/stackblitz/alien-signals), featuring the same core algorithm optimized for Rust's ownership model and zero-cost abstractions.
-
-## Features
-
-- **High Performance**: Push-pull propagation algorithm with minimal overhead
-- **Type Safety**: Leverages Rust's type system for compile-time guarantees
-- **Memory Efficient**: Uses `SlotMap` for stable node references and cache-friendly operations
-- **Effect Scopes**: Create isolated scopes with automatic cleanup via `scope()` and `scoped()`
-- **Nested Effects**: Full support for nested effect scopes with automatic cleanup
-- **Fine-grained Reactivity**: Track dependencies at the expression level
-- **Manual Batching**: Control when effects run with `start_batch`/`end_batch`
-
-## Performance
-
-Benchmark results comparing Rust implementation to TypeScript version:
-
-### Typescript
-
-```md
-> alien-signals@3.1.2 bench /Users/wuzekang/repos/alien-signals
-> npm run build && node --expose-gc benchs/propagate.mjs
-
-> alien-signals@3.1.2 build
-> node ./build.js
-
-clk: ~3.14 GHz
-cpu: Apple M2 Pro
-runtime: node 22.17.0 (arm64-darwin)
-
-| benchmark              |              avg |         min |         p75 |         p99 |         max |
-| ---------------------- | ---------------- | ----------- | ----------- | ----------- | ----------- |
-| propagate: 1 * 1       | ` 41.10 ns/iter` | ` 38.76 ns` | ` 41.62 ns` | ` 46.65 ns` | ` 74.98 ns` |
-| propagate: 1 * 10      | `222.95 ns/iter` | `209.74 ns` | `225.85 ns` | `239.19 ns` | `245.38 ns` |
-| propagate: 1 * 100     | `  1.92 µs/iter` | `  1.88 µs` | `  1.94 µs` | `  1.97 µs` | `  1.98 µs` |
-| propagate: 1 * 1000    | ` 31.47 µs/iter` | ` 31.11 µs` | ` 31.72 µs` | ` 31.94 µs` | ` 31.99 µs` |
-| propagate: 10 * 1      | `408.79 ns/iter` | `391.58 ns` | `414.05 ns` | `426.69 ns` | `438.91 ns` |
-| propagate: 10 * 10     | `  2.01 µs/iter` | `  1.98 µs` | `  2.02 µs` | `  2.07 µs` | `  2.07 µs` |
-| propagate: 10 * 100    | ` 34.44 µs/iter` | ` 33.53 µs` | ` 34.40 µs` | ` 35.12 µs` | ` 38.81 µs` |
-| propagate: 10 * 1000   | `345.75 µs/iter` | `321.96 µs` | `345.54 µs` | `444.75 µs` | `863.17 µs` |
-| propagate: 100 * 1     | `  3.89 µs/iter` | `  3.83 µs` | `  3.93 µs` | `  3.98 µs` | `  3.98 µs` |
-| propagate: 100 * 10    | ` 25.10 µs/iter` | ` 24.92 µs` | ` 25.18 µs` | ` 25.45 µs` | ` 25.48 µs` |
-| propagate: 100 * 100   | `245.28 µs/iter` | `226.50 µs` | `248.92 µs` | `307.63 µs` | `423.29 µs` |
-| propagate: 100 * 1000  | `  6.35 ms/iter` | `  5.54 ms` | `  6.51 ms` | `  8.65 ms` | `  9.61 ms` |
-| propagate: 1000 * 1    | ` 48.65 µs/iter` | ` 48.16 µs` | ` 48.70 µs` | ` 49.11 µs` | ` 49.25 µs` |
-| propagate: 1000 * 10   | `298.92 µs/iter` | `276.00 µs` | `303.46 µs` | `364.58 µs` | `448.17 µs` |
-| propagate: 1000 * 100  | `  3.67 ms/iter` | `  3.29 ms` | `  3.72 ms` | `  4.98 ms` | `  5.31 ms` |
-| propagate: 1000 * 1000 | `137.82 ms/iter` | `136.53 ms` | `138.51 ms` | `138.98 ms` | `139.59 ms` |
-```
-
-### Rust (Criterion)
-
-```md
-1 * 1                   time:   [38.909 ns 39.271 ns 39.671 ns]
-1 * 10                  time:   [245.73 ns 246.87 ns 248.04 ns]
-1 * 100                 time:   [2.0650 µs 2.0706 µs 2.0766 µs]
-1 * 1000                time:   [21.029 µs 21.217 µs 21.430 µs]
-10 * 1                  time:   [347.47 ns 351.07 ns 355.92 ns]
-10 * 10                 time:   [2.2159 µs 2.3328 µs 2.4929 µs]
-10 * 100                time:   [24.907 µs 25.273 µs 25.694 µs]
-10 * 1000               time:   [219.27 µs 220.58 µs 222.40 µs]
-100 * 1                 time:   [3.3235 µs 3.3657 µs 3.4206 µs]
-100 * 10                time:   [25.614 µs 25.891 µs 26.192 µs]
-100 * 100               time:   [250.48 µs 251.69 µs 253.44 µs]
-100 * 1000              time:   [2.1764 ms 2.2486 ms 2.3410 ms]
-1000 * 1                time:   [38.952 µs 39.249 µs 39.584 µs]
-1000 * 10               time:   [244.16 µs 245.34 µs 246.71 µs]
-1000 * 100              time:   [2.5920 ms 2.5996 ms 2.6079 ms]
-1000 * 1000             time:   [22.838 ms 23.110 ms 23.476 ms]
-```
-
-## Installation
-
-Add to your `Cargo.toml`:
-
-```toml
-[dependencies]
-samara_signals = "0.1"
-```
-
-## Usage
-
-### Signals, Computed, and Effects
+A high-performance reactive signal library for Rust, porting the
+[alien-signals](https://github.com/stackblitz/alien-signals) propagation algorithm:
+link/version-based dependency tracking, glitch-free updates, and equality
+short-circuiting for derived values — with no garbage collector and no
+per-node reference counting.
 
 ```rust
-use samara_signals::{signal, computed, effect};
+use samara_signals::prelude::*;
 
-let count = signal(1);
-let double_count = computed(move |_| count.get() * 2);
+let src = signal(1);
 
+// Derived values recompute lazily and only propagate on change
+let doubled = memo(move || src.get() * 2);
+
+let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+let log2 = log.clone();
 let _effect = effect(move || {
-    println!("Count is: {}", count.get());
-});
-// Console: Count is: 1
-
-println!("{}", double_count.get()); // 2
-
-count.set(2);
-// Console: Count is: 2
-
-println!("{}", double_count.get()); // 4
-```
-
-### Reading and Writing Signals
-
-The library provides different methods for accessing signal values:
-
-```rust
-use samara_signals::signal;
-
-let s = signal(vec![1, 2, 3]);
-
-// Get a copy of the value
-let value = s.get();
-
-// Get a reference with automatic tracking
-let guard = s.read();
-println!("{:?}", guard.len());
-// guard is dropped here, untracking the signal
-
-// Get a mutable reference without triggering updates
-let mut guard = s.write();
-guard.push(4);
-// Changes are applied but effects are not notified
-```
-
-### Effect Scopes
-
-Scopes allow you to group effects and clean them up together:
-
-```rust
-use samara_signals::{signal, effect, scope};
-
-let count = signal(1);
-
-let scope = scope(move || {
-    effect(move || {
-        println!("Count in scope: {}", count.get());
-    });
+    log2.borrow_mut().push(doubled.get());
 });
 
-count.set(2);
+assert_eq!(*log.borrow(), vec![2]);
 
-scope.cleanup();
-
-count.set(3);
-// panic - effect was cleaned up
+src.set(10); // effect re-runs once, memo recomputed once
+assert_eq!(*log.borrow(), vec![2, 20]);
 ```
 
-### Nested Effects
+## What's inside
 
-Effects can be nested inside other effects. Inner effects from previous runs are automatically cleaned up:
+- **`signal`** — reactive state with guards (`read`/`write`/`peek`), `with`/`with_untracked`/`update` callbacks, and `Readable` trait
+- **`computed` / `memo`** — lazily evaluated derived values with `get`/`get_untracked`/`with`/`with_untracked`; `memo` only propagates when the value actually changes (`PartialEq`)
+- **`Readable`** — common read-only trait implemented by both `Signal<T>` and `Computed<T>` for generic functions/components
+- **`batch` / `untrack`** — panic-safe RAII batching and untracked reads
+- **`effect` / `scope`** — automatic dependency tracking and hierarchical cleanup; children created inside an effect are disposed and re-created on each run
+- **context** — typed, scope-aware dependency injection (`provide_context` / `use_context`)
+- **`resource` / `scoped_future`** — executor-agnostic, scope-bound async tasks and reactive resources that cancel automatically when dependencies change or scopes dispose
+
+## Guarantees
+
+- **Zero runtime dependencies** by default (optional `serde` feature for graph serialization)
+- **Glitch-free**: diamond dependencies settle before effects run; effects observe consistent values
+- **Misuse panics instead of corrupting memory**: use-after-dispose, signal borrow conflicts, and dependency cycles are detected with explicit panic messages in debug *and* release
+- Debug builds additionally enforce the reactive system's borrow discipline with caller locations; the core test suites are clean under Miri
+
+## Scopes and disposal
+
+Everything created inside a `scope` (signals, memos, effects, nested scopes) is
+cleaned up on `dispose` — links unlinked, callbacks freed. Handles are `Copy`,
+`!Send + !Sync`, and not lifetime-branded; using one after disposal panics.
 
 ```rust
-use samara_signals::{signal, effect};
-
-let show = signal(true);
-let count = signal(1);
-
-effect(move || {
-    if show.get() {
-        // Inner effect is created when show() is true
-        effect(move || {
-            println!("Count is: {}", count.get());
-        });
-    }
+let scope = scope(|| {
+    let s = signal(1);
+    let _m = memo(move || s.get() + 1);
 });
-// Console: Count is: 1
-
-count.set(2);
-// Console: Count is: 2
-
-// When show becomes false, inner effect is cleaned up
-show.set(false);
-// No output
-
-count.set(3);
-// No output (inner effect no longer exists)
+scope.dispose();
 ```
 
-### Scoped Utility
+## Async (executor-agnostic)
 
-Create reusable scoped computations with deferred execution:
+`scoped_future` wraps any `Future` so it preserves `current_scope` across
+`.await` points and cancels automatically when its owning `Scope` is disposed.
+`resource` pairs reactive dependency tracking with your own local spawner
+(`tokio::task::spawn_local`, `wasm_bindgen_futures::spawn_local`, or a custom
+event loop):
 
 ```rust
-use samara_signals::scoped;
+use samara_signals::prelude::*;
 
-let scoped_fn = scoped(|x: i32| {
-    let s = signal(x);
-    s.get() * 2
-});
-
-// Execute multiple times with cleanup
-let (result1, scope1) = scoped_fn(5);
-println!("{}", result1); // 10
-
-let (result2, scope2) = scoped_fn(10);
-println!("{}", result2); // 20
-
-// Cleanup when done
-scope1.cleanup();
-scope2.cleanup();
+let user_id = signal(1);
+let r = resource(
+    |task| { tokio::task::spawn_local(task); },
+    move || {
+        let id = user_id.get(); // tracked: refetch & cancel previous on change
+        async move { fetch_user(id).await }
+    },
+);
 ```
 
-### Manual Batching
-
-Control when effects are executed:
+To avoid passing the spawner repeatedly, wrap `resource` once for your runtime:
 
 ```rust
-use samara_signals::{signal, effect, start_batch, end_batch};
-
-let s = signal(0);
-let mut count = 0;
-
-let _effect = effect(move || {
-    count += 1;
-    s.get();
-});
-
-start_batch();
-s.set(1);
-s.set(2);
-s.set(3);
-end_batch();
-
-// Effect only runs once
-assert_eq!(count, 2);
+pub fn my_resource<F, Fut, T>(f: F) -> Resource<T>
+where
+    F: Fn() -> Fut + 'static,
+    Fut: std::future::Future<Output = T> + 'static,
+    T: 'static,
+{
+    // Swap `tokio::task::spawn_local` for `wasm_bindgen_futures::spawn_local`, etc.
+    samara_signals::resource(|task| { tokio::task::spawn_local(task); }, f)
+}
 ```
 
-### Effect Cleanup Callbacks
+## Benchmarks
 
-```rust
-use samara_signals::{signal, effect, on_cleanup};
+`cargo bench --bench propagate` measures wide/deep memo graphs (`1×1` up to
+`1000×1000` = 1,000,000 nodes). Steady state scales linearly at ~20–28ns per
+memo update all the way from L1-resident to DRAM-resident graphs.
 
-let s = signal(1);
-let _effect = effect(move || {
-    on_cleanup(|| {
-        println!("Effect is being cleaned up");
-    });
-    s.get();
-});
-```
+Measured sequentially on the same machine (**Apple M2 Pro**, `samara-signals 0.3.0`
+release via Criterion vs upstream `stackblitz/alien-signals` on **Node.js v22.23.2**):
 
-### Borrow Checking
-
-The library provides runtime borrow checking to prevent memory issues:
-
-```rust
-use samara_signals::{signal};
-
-let s = signal(vec![1]);
-
-// Reading is safe
-let guard1 = s.read();
-let len = guard1.len();
-
-// Multiple reads are allowed
-let guard2 = s.read();
-let first = guard1[0];
-
-// But writing while reading would panic at runtime
-// let mut guard3 = s.write(); // This would panic!
-```
-
-## Testing
-
-Run the test suite:
-
-```bash
-cargo test
-```
-
-Run benchmarks:
-
-```bash
-cargo bench
-```
+| Graph (`w × h`) | `samara-signals` (Rust) | `alien-signals` (Node.js 22) | Speedup |
+| --- | ---: | ---: | ---: |
+| `1 × 1` | `68.89 ns` | `63.13 ns` | `0.92×` |
+| `1 × 10` | `334.36 ns` | `314.93 ns` | `0.94×` |
+| `1 × 100` | `2.73 µs` | `2.65 µs` | `0.97×` |
+| `1 × 1000` | `20.40 µs` | `41.35 µs` | **`2.03×`** |
+| `10 × 1` | `500.43 ns` | `585.07 ns` | `1.17×` |
+| `10 × 10` | `2.82 µs` | `3.12 µs` | `1.11×` |
+| `10 × 100` | `24.94 µs` | `53.67 µs` | **`2.15×`** |
+| `10 × 1000` | `215.09 µs` | `688.38 µs` | **`3.20×`** |
+| `100 × 1` | `4.95 µs` | `5.59 µs` | `1.13×` |
+| `100 × 10` | `27.71 µs` | `45.07 µs` | `1.63×` |
+| `100 × 100` | `276.93 µs` | `604.46 µs` | **`2.18×`** |
+| `100 × 1000` | `2.25 ms` | `20.34 ms` | **`9.04×`** |
+| `1000 × 1` | `52.00 µs` | `76.59 µs` | `1.47×` |
+| `1000 × 10` | `284.20 µs` | `447.26 µs` | `1.57×` |
+| `1000 × 100` | `2.87 ms` | `14.16 ms` | **`4.93×`** |
+| `1000 × 1000` | `23.60 ms` | `390.68 ms` | **`16.56×`** |
 
 ## License
 
