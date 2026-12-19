@@ -241,3 +241,38 @@ async fn test_resource_notifies_value_readers() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn test_resource_same_poll_reentrant_refetch_does_not_overwrite_newer() {
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let id = signal(1i32);
+            let r = resource(spawn_local_task, move || {
+                let current = id.get();
+                async move {
+                    if current == 1 {
+                        tokio::task::yield_now().await;
+                        // Trigger a refetch in the SAME poll right before returning Ready(100).
+                        // The generation guard must discard this stale result.
+                        id.set(2);
+                        100
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        200
+                    }
+                }
+            });
+
+            // Wait for task 1's poll (which triggers task 2) to finish, before task 2 completes.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert_eq!(r.value.get(), None);
+            assert!(r.loading.get());
+
+            // Wait for task 2 to finish.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(r.value.get(), Some(200));
+            assert!(!r.loading.get());
+        })
+        .await;
+}

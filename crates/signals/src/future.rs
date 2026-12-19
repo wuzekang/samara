@@ -131,7 +131,14 @@ impl<F: Future> Future for ScopedFuture<F> {
             Poll::Ready(output) => {
                 this.future = None;
                 this.cancel.waker.borrow_mut().take();
-                Poll::Ready(Some(output))
+                // If polling the future triggered cancellation (e.g. disposed
+                // its own scope or re-ran its enclosing effect) before
+                // returning `Ready`, discard the stale output.
+                if this.cancel.cancelled.get() {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Ready(Some(output))
+                }
             }
             Poll::Pending => {
                 // Re-check in case polling the future disposed its own scope.
@@ -161,17 +168,14 @@ pub fn scoped_future<F: Future>(future: F) -> ScopedFuture<F> {
 /// Type-erased unit future produced by [`resource`] and handed to a user-supplied
 /// spawner (e.g. `|task| { tokio::task::spawn_local(task); }`).
 pub struct ScopedTask {
-    inner: ScopedFuture<Pin<Box<dyn Future<Output = ()> + 'static>>>,
+    inner: Pin<Box<dyn Future<Output = ()> + 'static>>,
 }
 
 impl Future for ScopedTask {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        match Pin::new(&mut self.inner).poll(cx) {
-            Poll::Ready(_) => Poll::Ready(()),
-            Poll::Pending => Poll::Pending,
-        }
+        self.inner.as_mut().poll(cx)
     }
 }
 
@@ -202,27 +206,34 @@ impl<T> std::fmt::Debug for Resource<T> {
 ///
 /// `func` runs synchronously on every (re)fetch — signal reads inside `func`
 /// are tracked and trigger a refetch whenever they change. The returned future
-/// is wrapped in a [`ScopedTask`] and passed to `spawner`; if a dependency
-/// changes (or the owning scope is disposed) while a fetch is in flight, the
-/// previous task is cancelled automatically so stale results are never written.
+/// is wrapped in a [`ScopedFuture`] and passed to `spawner` as a [`ScopedTask`];
+/// if a dependency changes (or the owning scope is disposed) while a fetch is
+/// in flight, the previous future is cancelled automatically so stale results
+/// never overwrite newer ones.
 ///
-/// While re-fetching, `value` keeps the previous result and `loading` is
-/// `true`. Errors are not modeled — make `Output` a `Result` if needed.
+/// While re-fetching, `value` keeps the previous result (stale-while-revalidate)
+/// and `loading` is `true`. Errors are not modeled — make `Output` a `Result`
+/// if needed.
 ///
-/// # Example
+/// # Defining a runtime-specific helper
+///
+/// If your application uses one runtime (e.g. Tokio `LocalSet` or
+/// `wasm-bindgen-futures`), wrap `resource` once in a tiny helper so callers
+/// don't pass the spawner repeatedly:
 ///
 /// ```rust
 /// use samara_signals::prelude::*;
+/// use std::future::Future;
 ///
-/// # async fn fetch_user(id: i32) -> String { format!("user{id}") }
-/// # fn demo(spawn_local: impl Fn(ScopedTask) + 'static) {
-/// let user_id = signal(1);
-/// let r = resource(spawn_local, move || {
-///     let id = user_id.get(); // tracked: refetch on change
-///     async move { fetch_user(id).await }
-/// });
-/// assert!(r.loading.get());
-/// # }
+/// # fn spawn_on_my_runtime(_task: ScopedTask) {}
+/// pub fn my_resource<F, Fut, T>(f: F) -> Resource<T>
+/// where
+///     F: Fn() -> Fut + 'static,
+///     Fut: Future<Output = T> + 'static,
+///     T: 'static,
+/// {
+///     resource(spawn_on_my_runtime, f)
+/// }
 /// ```
 pub fn resource<Spawn, Func, Fut, Output>(spawner: Spawn, func: Func) -> Resource<Output>
 where
@@ -237,17 +248,18 @@ where
     effect(move || {
         // Call `func` synchronously here so signal reads inside it are tracked
         // by this effect and trigger refetches on change.
-        let fut = func();
+        let scoped = scoped_future(func());
         loading.set(true);
 
         let task = ScopedTask {
-            inner: scoped_future(Box::pin(async move {
-                let output = fut.await;
-                batch(|| {
-                    value.set(Some(output));
-                    loading.set(false);
-                });
-            }) as Pin<Box<dyn Future<Output = ()> + 'static>>),
+            inner: Box::pin(async move {
+                if let Some(output) = scoped.await {
+                    batch(|| {
+                        value.set(Some(output));
+                        loading.set(false);
+                    });
+                }
+            }),
         };
         spawner(task);
     });

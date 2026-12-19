@@ -78,6 +78,20 @@ let r = resource(
 );
 ```
 
+To avoid passing the spawner repeatedly, wrap `resource` once for your runtime:
+
+```rust
+pub fn my_resource<F, Fut, T>(f: F) -> Resource<T>
+where
+    F: Fn() -> Fut + 'static,
+    Fut: std::future::Future<Output = T> + 'static,
+    T: 'static,
+{
+    // Swap `tokio::task::spawn_local` for `wasm_bindgen_futures::spawn_local`, etc.
+    samara_signals::resource(|task| { tokio::task::spawn_local(task); }, f)
+}
+```
+
 ## Benchmarks
 
 `cargo bench --bench propagate` measures wide/deep memo graphs (1×1 up to
