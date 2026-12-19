@@ -94,9 +94,30 @@ where
 
 ## Benchmarks
 
+![samara-signals benchmark comparison](https://raw.githubusercontent.com/wuzekang/samara/main/assets/benchmark.svg)
+
 `cargo bench --bench propagate` measures wide/deep memo graphs (`1×1` up to
 `1000×1000` = 1,000,000 nodes). Steady state scales linearly at ~20–28ns per
 memo update all the way from L1-resident to DRAM-resident graphs.
+
+### vs Rust reactive libraries
+
+Measured on **Apple M2 Pro** (`release` + thin LTO, isolated subprocess per
+case, output correctness verified on every run):
+
+| Graph (`w × h`) | `samara-signals 0.3.1` | `sycamore-reactive 0.9.3` | `floem_reactive 0.2.0` | `leptos` (`reactive_graph 0.2.16`)* |
+| --- | ---: | ---: | ---: | ---: |
+| `1 × 1` | **`50.82 ns`** | `105.71 ns` (`2.1×`) | `925.72 ns` (`18×`) | `781.36 ns` (`15×`) |
+| `1 × 100` | **`2.73 µs`** | `5.09 µs` (`1.9×`) | `68.43 µs` (`25×`) | `895.53 µs` (`328×`) |
+| `1 × 1000` | **`19.76 µs`** | `55.37 µs` (`2.8×`) | `637.83 µs` (`32×`) | `83.67 ms`† (`4,234×`) |
+| `10 × 100` | **`25.07 µs`** | `55.71 µs` (`2.2×`) | `636.99 µs` (`25×`) | `9.02 ms` (`360×`) |
+| `100 × 100` | **`279.57 µs`** | `553.54 µs` (`2.0×`) | `8.08 ms` (`29×`) | `89.06 ms` (`319×`) |
+| `1000 × 1` | **`47.62 µs`** | `642.12 µs` (`13×`) | `1.16 ms` (`24×`) | `2.29 ms` (`48×`) |
+
+> \* `reactive_graph` (Leptos 0.7+) is designed to be thread-safe (`Send + Sync` via `Arc<RwLock>`) for multi-threaded SSR and was benchmarked with `ImmediateEffect`; the other crates above are single-threaded (`!Send + !Sync`).
+> † `reactive_graph` overflowed default (8 MB) and 64 MB thread stacks on `1 × 1000` due to recursive evaluation and was measured on a 512 MB stack.
+
+### vs `alien-signals` (Node.js 22)
 
 Measured sequentially on the same machine (**Apple M2 Pro**, `samara-signals 0.3.1`
 release via Criterion vs upstream `stackblitz/alien-signals` on **Node.js v22.23.2**):
