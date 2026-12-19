@@ -10,6 +10,49 @@ new_key_type! {
     pub struct NodeKey;
 }
 
+/// Zero-sized marker that pins a reactive handle to the thread that created it.
+///
+/// Handles are thin references into a thread-local node graph: their keys only
+/// identify nodes within the creating thread's system, so moving a handle to
+/// another thread would silently alias an unrelated node there. A raw pointer
+/// is neither `Send` nor `Sync`, and `PhantomData` is zero-sized, `Copy`, and
+/// `Clone` — handles keep their layout and their `Copy`/`Clone` impls.
+///
+/// Every public handle carries this marker; the examples below must not
+/// compile — they are the regression test for that guarantee:
+///
+/// ```compile_fail
+/// use samara_signals::*;
+/// let s = signal(1);
+/// std::thread::spawn(move || { s.get(); }); // `Signal` is `!Send`
+/// ```
+///
+/// ```compile_fail
+/// use samara_signals::*;
+/// fn share<T: Sync>(_: &T) {}
+/// let s = signal(1);
+/// share(&s); // `Signal` is `!Sync`
+/// ```
+///
+/// ```compile_fail
+/// use samara_signals::*;
+/// let c = computed(|_prev: Option<i32>| 1);
+/// std::thread::spawn(move || { c.get(); }); // `Computed` is `!Send`
+/// ```
+///
+/// ```compile_fail
+/// use samara_signals::*;
+/// let e = effect(|| {});
+/// std::thread::spawn(move || { e.dispose(); }); // `Effect` is `!Send`
+/// ```
+///
+/// ```compile_fail
+/// use samara_signals::*;
+/// let sc = scope(|| {});
+/// std::thread::spawn(move || { sc.dispose(); }); // `Scope` is `!Send`
+/// ```
+pub(crate) type Local = std::marker::PhantomData<*const ()>;
+
 /// Trait for type-erased derived node operations
 pub trait ComputedOps {
     fn update(&mut self) -> bool;

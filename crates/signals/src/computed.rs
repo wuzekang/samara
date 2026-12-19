@@ -1,13 +1,14 @@
 use crate::{
     NodeKey,
     runtime::REACTIVE_SYSTEM,
-    types::{Location, NodeInner, caller},
+    types::{Local, Location, NodeInner, caller},
 };
 use std::{marker::PhantomData, ops::Deref};
 
 pub struct Computed<T> {
     node: crate::types::NodeKey,
     _marker: std::marker::PhantomData<T>,
+    _local: Local,
 }
 
 impl<T> Clone for Computed<T> {
@@ -15,6 +16,7 @@ impl<T> Clone for Computed<T> {
         Self {
             node: self.node.clone(),
             _marker: self._marker.clone(),
+            _local: self._local.clone(),
         }
     }
 }
@@ -30,6 +32,7 @@ impl<T: 'static> Computed<T> {
         Self {
             node,
             _marker: std::marker::PhantomData,
+            _local: PhantomData,
         }
     }
 
@@ -71,6 +74,7 @@ impl<T: PartialEq + 'static> Computed<T> {
         Self {
             node,
             _marker: std::marker::PhantomData,
+            _local: PhantomData,
         }
     }
 }
@@ -96,6 +100,7 @@ where
 pub struct ComputedRef<'a, T> {
     node: NodeKey,
     _marker: PhantomData<&'a T>,
+    _local: Local,
 }
 
 impl<T> ComputedRef<'_, T> {
@@ -103,6 +108,7 @@ impl<T> ComputedRef<'_, T> {
         Self {
             node,
             _marker: PhantomData,
+            _local: PhantomData,
         }
     }
 }

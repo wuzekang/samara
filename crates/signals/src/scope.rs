@@ -1,9 +1,11 @@
 use crate::runtime::REACTIVE_SYSTEM;
-use crate::types::{Location, NodeKey, caller};
+use crate::types::{Local, Location, NodeKey, caller};
+use std::marker::PhantomData;
 
 #[derive(Clone, Copy)]
 pub struct Scope {
     node: NodeKey,
+    _local: Local,
 }
 
 impl std::fmt::Debug for Scope {
@@ -40,7 +42,10 @@ impl std::hash::Hash for Scope {
 
 impl Scope {
     pub fn new(node: NodeKey) -> Self {
-        Self { node }
+        Self {
+            node,
+            _local: PhantomData,
+        }
     }
 
     /// The raw node key identifying this scope.
@@ -50,7 +55,10 @@ impl Scope {
 
     pub fn run<F: FnOnce() + 'static>(f: F, caller: Location) -> Self {
         let scope = REACTIVE_SYSTEM.with(move |ctx| ctx.new_scope(f, caller));
-        Self { node: scope }
+        Self {
+            node: scope,
+            _local: PhantomData,
+        }
     }
 
     pub fn dispose(&self) {
@@ -124,13 +132,15 @@ where
     T: 'static,
 {
     let caller = caller();
-    // CAPTURE the current scope at closure creation time
-    let parent_scope = REACTIVE_SYSTEM.with(|ctx| ctx.current_scope());
+    // CAPTURE the current scope at closure creation time. Capturing the
+    // `Scope` itself (rather than its raw key) pins the closure to this
+    // thread: the key only identifies nodes in this thread's graph.
+    let parent_scope = current_scope();
 
     move |t| {
         REACTIVE_SYSTEM.with(|ctx| {
             // Create child scope node with the CAPTURED parent
-            let scope_node = ctx.new_child_scope(parent_scope, caller);
+            let scope_node = ctx.new_child_scope(parent_scope.node, caller);
 
             // Set as current scope
             let prev_scope = ctx.current_scope();

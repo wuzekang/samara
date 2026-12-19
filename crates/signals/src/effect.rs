@@ -1,9 +1,11 @@
 use crate::runtime::REACTIVE_SYSTEM;
-use crate::types::{Location, NodeKey, caller};
+use crate::types::{Local, Location, NodeKey, caller};
+use std::marker::PhantomData;
 
 #[derive(Clone, Copy)]
 pub struct Effect {
     node: NodeKey,
+    _local: Local,
 }
 
 impl std::fmt::Debug for Effect {
@@ -15,7 +17,10 @@ impl std::fmt::Debug for Effect {
 impl Effect {
     pub fn new<F: FnMut() + 'static>(effect: F, caller: Location) -> Self {
         let node = REACTIVE_SYSTEM.with(move |ctx| ctx.new_effect(effect, caller));
-        Self { node }
+        Self {
+            node,
+            _local: PhantomData,
+        }
     }
 
     /// Like [`new`], but the effect re-runs until the graph settles when its
@@ -23,7 +28,10 @@ impl Effect {
     /// deferring the invalidation.
     pub fn new_cascade<F: FnMut() + 'static>(effect: F, caller: Location) -> Self {
         let node = REACTIVE_SYSTEM.with(move |ctx| ctx.new_effect_cascade(effect, caller));
-        Self { node }
+        Self {
+            node,
+            _local: PhantomData,
+        }
     }
     pub fn dispose(&self) {
         REACTIVE_SYSTEM.with(|ctx| {
@@ -95,7 +103,10 @@ pub fn current_effect() -> Option<Effect> {
     REACTIVE_SYSTEM.with(|ctx| {
         let node = ctx.active_sub()?;
         if ctx.node_exists(node) {
-            Some(Effect { node })
+            Some(Effect {
+                node,
+                _local: PhantomData,
+            })
         } else {
             None
         }
@@ -127,6 +138,7 @@ pub struct EffectContextGuard {
     node: NodeKey,
     prev_scope: NodeKey,
     prev_sub: Option<NodeKey>,
+    _local: Local,
 }
 
 impl EffectContextGuard {
@@ -141,6 +153,7 @@ impl EffectContextGuard {
             node,
             prev_scope,
             prev_sub,
+            _local: PhantomData,
         }
     }
 }
