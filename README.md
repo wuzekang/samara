@@ -98,15 +98,15 @@ where
 `1000×1000` = 1,000,000 nodes). Steady state scales linearly at ~20–28ns per
 memo update all the way from L1-resident to DRAM-resident graphs.
 
-Measured sequentially on the same machine (**Apple M2 Pro**, `samara-signals 0.3.0`
+Measured sequentially on the same machine (**Apple M2 Pro**, `samara-signals 0.3.1`
 release via Criterion vs upstream `stackblitz/alien-signals` on **Node.js v22.23.2**):
 
 | Graph (`w × h`) | `samara-signals` (Rust) | `alien-signals` (Node.js 22) | Speedup |
 | --- | ---: | ---: | ---: |
-| `1 × 1` | `68.89 ns` | `63.13 ns` | `0.92×` |
+| `1 × 1` | `51.53 ns` | `63.13 ns` | **`1.23×`** |
 | `1 × 10` | `334.36 ns` | `314.93 ns` | `0.94×` |
 | `1 × 100` | `2.73 µs` | `2.65 µs` | `0.97×` |
-| `1 × 1000` | `20.40 µs` | `41.35 µs` | **`2.03×`** |
+| `1 × 1000` | `19.84 µs` | `41.35 µs` | **`2.08×`** |
 | `10 × 1` | `500.43 ns` | `585.07 ns` | `1.17×` |
 | `10 × 10` | `2.82 µs` | `3.12 µs` | `1.11×` |
 | `10 × 100` | `24.94 µs` | `53.67 µs` | **`2.15×`** |
@@ -115,7 +115,7 @@ release via Criterion vs upstream `stackblitz/alien-signals` on **Node.js v22.23
 | `100 × 10` | `27.71 µs` | `45.07 µs` | `1.63×` |
 | `100 × 100` | `276.93 µs` | `604.46 µs` | **`2.18×`** |
 | `100 × 1000` | `2.25 ms` | `20.34 ms` | **`9.04×`** |
-| `1000 × 1` | `52.00 µs` | `76.59 µs` | `1.47×` |
+| `1000 × 1` | `43.18 µs` | `76.59 µs` | **`1.77×`** |
 | `1000 × 10` | `284.20 µs` | `447.26 µs` | `1.57×` |
 | `1000 × 100` | `2.87 ms` | `14.16 ms` | **`4.93×`** |
 | `1000 × 1000` | `23.60 ms` | `390.68 ms` | **`16.56×`** |
