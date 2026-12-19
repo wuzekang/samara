@@ -118,14 +118,12 @@ impl<T: 'static> Deref for ComputedRef<'_, T> {
 
     fn deref(&self) -> &Self::Target {
         let value = REACTIVE_SYSTEM.with(|ctx| {
-            if let NodeInner::Computed(inner) = &ctx
-                .inner
-                .borrow()
+            let sys = ctx.inner.borrow();
+            let idx = sys
                 .nodes
-                .get(self.node)
-                .expect("Computed accessed after cleanup")
-                .inner
-            {
+                .resolve(self.node)
+                .expect("Computed accessed after cleanup");
+            if let NodeInner::Computed(inner) = sys.nodes.inner(idx) {
                 let (ptr, ty) = inner.value_ptr();
                 assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
                 ptr as *const T

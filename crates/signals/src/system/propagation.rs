@@ -1,28 +1,29 @@
 use crate::{
     system::ReactiveSystemRef,
-    types::{Link, LinkKey, NodeKey, ReactiveFlags},
+    types::{Link, LinkKey, NodeIdx, ReactiveFlags},
 };
 
 impl super::ReactiveSystem {
     /// Notify effects that need to run
-    pub fn notify(&mut self, effect: NodeKey) {
+    pub fn notify(&mut self, effect: NodeIdx) {
         let mut effect = effect;
         let mut insert_index = self.queued_length;
         let mut first_inserted_index = insert_index;
 
         loop {
+            let effect_key = self.nodes.key_of(effect);
             if insert_index >= self.queued.len() {
-                self.queued.push(effect);
+                self.queued.push(effect_key);
             } else {
-                self.queued[insert_index] = effect;
+                self.queued[insert_index] = effect_key;
             }
             insert_index += 1;
-            let subs = self.nodes[effect].subs;
+            let subs = self.nodes.hot(effect).subs;
             let Some(subs) = subs else {
                 break;
             };
             effect = self.links[subs].sub;
-            if !(self.nodes[effect].flags.contains(ReactiveFlags::WATCHING)) {
+            if !(self.nodes.hot(effect).flags.contains(ReactiveFlags::WATCHING)) {
                 break;
             }
         }
@@ -38,12 +39,14 @@ impl super::ReactiveSystem {
     }
 
     /// Handle node that is no longer watched
-    pub fn unwatched(&mut self, node: NodeKey) {
-        if !(self.nodes[node].flags.contains(ReactiveFlags::MUTABLE)) {
+    pub fn unwatched(&mut self, node: NodeIdx) {
+        let hot = *self.nodes.hot(node);
+        if !(hot.flags.contains(ReactiveFlags::MUTABLE)) {
             self.purge_scope(node);
-        } else if self.nodes[node].deps_tail.is_some() {
-            self.nodes[node].deps_tail = None;
-            self.nodes[node].flags = ReactiveFlags::MUTABLE | ReactiveFlags::DIRTY;
+        } else if hot.deps_tail.is_some() {
+            let hot_mut = self.nodes.hot_mut(node);
+            hot_mut.deps_tail = None;
+            hot_mut.flags = ReactiveFlags::MUTABLE | ReactiveFlags::DIRTY;
             self.purge_deps(node, false);
         }
     }
@@ -54,8 +57,8 @@ impl super::ReactiveSystem {
         let mut next = self.links[link].next_sub;
         self.stack.clear();
         'top: loop {
-            let sub_key = self.links[link].sub;
-            let sub = &mut self.nodes[sub_key];
+            let sub_idx = self.links[link].sub;
+            let sub = self.nodes.hot_mut(sub_idx);
             let mut flags = sub.flags;
 
             if !(flags.intersects(
@@ -76,9 +79,9 @@ impl super::ReactiveSystem {
             } else if !(flags.contains(ReactiveFlags::RECURSED_CHECK)) {
                 sub.flags = (flags & (!ReactiveFlags::RECURSED)) | ReactiveFlags::PENDING;
             } else if !(flags.contains(ReactiveFlags::DIRTY | ReactiveFlags::PENDING))
-                && self.is_valid_link(link, sub_key)
+                && self.is_valid_link(link, sub_idx)
             {
-                self.nodes[sub_key].flags =
+                self.nodes.hot_mut(sub_idx).flags =
                     flags | (ReactiveFlags::RECURSED | ReactiveFlags::PENDING);
                 flags &= ReactiveFlags::MUTABLE;
             } else {
@@ -86,11 +89,11 @@ impl super::ReactiveSystem {
             }
 
             if flags.contains(ReactiveFlags::WATCHING) {
-                self.notify(sub_key);
+                self.notify(sub_idx);
             }
 
             if flags.contains(ReactiveFlags::MUTABLE) {
-                let subs = self.nodes[sub_key].subs;
+                let subs = self.nodes.hot(sub_idx).subs;
                 if let Some(subs) = subs {
                     let next_sub = self.links[subs].next_sub;
                     link = subs;
@@ -121,7 +124,7 @@ impl super::ReactiveSystem {
     }
 
     /// Check if a node is dirty and needs updating
-    pub fn check_dirty(this: &ReactiveSystemRef<Self>, mut link: LinkKey, mut sub: NodeKey) -> bool {
+    pub fn check_dirty(this: &ReactiveSystemRef<Self>, mut link: LinkKey, mut sub: NodeIdx) -> bool {
         let mut check_depth = 0;
         let mut dirty = false;
         this.borrow_mut().stack.clear();
@@ -132,12 +135,13 @@ impl super::ReactiveSystem {
             // must re-read it.
             let (dep, dep_flags, sub_dirty, mut next_dep) = {
                 let sys = this.borrow();
-                let dep = sys.links[link].dep;
+                let l = &sys.links[link];
+                let dep = l.dep_idx();
                 (
                     dep,
-                    sys.nodes[dep].flags,
-                    sys.nodes[sub].flags.contains(ReactiveFlags::DIRTY),
-                    sys.links[link].next_dep,
+                    sys.nodes.hot(dep).flags,
+                    sys.nodes.hot(sub).flags.contains(ReactiveFlags::DIRTY),
+                    l.next_dep,
                 )
             };
 
@@ -147,7 +151,7 @@ impl super::ReactiveSystem {
                 // update() runs the dep's getter (user code) — no borrow held.
                 if Self::update(this, dep) {
                     let mut sys = this.borrow_mut();
-                    let subs = sys.nodes[dep].subs.unwrap();
+                    let subs = sys.nodes.hot(dep).subs.unwrap();
                     if sys.links[subs].next_sub.is_some() {
                         sys.shallow_propagate(subs);
                     }
@@ -160,10 +164,11 @@ impl super::ReactiveSystem {
             } else if dep_flags.contains(ReactiveFlags::MUTABLE | ReactiveFlags::PENDING) {
                 link = {
                     let mut sys = this.borrow_mut();
-                    if sys.links[link].next_sub.is_some() || sys.links[link].prev_sub.is_some() {
+                    let l = &sys.links[link];
+                    if l.next_sub.is_some() || l.prev_sub.is_some() {
                         sys.stack.push(link);
                     }
-                    sys.nodes[dep].deps.unwrap()
+                    sys.nodes.hot(dep).deps.unwrap()
                 };
                 sub = dep;
                 check_depth += 1;
@@ -181,7 +186,7 @@ impl super::ReactiveSystem {
                 check_depth -= 1;
                 let (first_sub, has_multiple_subs, next_link) = {
                     let mut sys = this.borrow_mut();
-                    let first_sub = sys.nodes[sub].subs.unwrap();
+                    let first_sub = sys.nodes.hot(sub).subs.unwrap();
                     let has_multiple_subs = sys.links[first_sub].next_sub.is_some();
                     let next_link = if has_multiple_subs {
                         sys.stack.pop().unwrap()
@@ -203,14 +208,17 @@ impl super::ReactiveSystem {
                     }
                     dirty = false;
                 } else {
-                    this.borrow_mut().nodes[sub]
+                    this.borrow_mut()
+                        .nodes
+                        .hot_mut(sub)
                         .flags
                         .remove(ReactiveFlags::PENDING);
                 }
 
                 let (next_sub, next_dep) = {
                     let sys = this.borrow();
-                    (sys.links[link].sub, sys.links[link].next_dep)
+                    let l = &sys.links[link];
+                    (l.sub, l.next_dep)
                 };
                 sub = next_sub;
                 if let Some(next_dep) = next_dep {
@@ -228,9 +236,10 @@ impl super::ReactiveSystem {
         let mut link = link;
         loop {
             let Link { sub, next_sub, .. } = self.links[link];
-            let flags = self.nodes[sub].flags;
+            let sub_hot = self.nodes.hot_mut(sub);
+            let flags = sub_hot.flags;
             if (flags & (ReactiveFlags::PENDING | ReactiveFlags::DIRTY)) == ReactiveFlags::PENDING {
-                self.nodes[sub].flags = flags | ReactiveFlags::DIRTY;
+                sub_hot.flags = flags | ReactiveFlags::DIRTY;
                 if (flags & (ReactiveFlags::WATCHING | ReactiveFlags::RECURSED_CHECK))
                     == ReactiveFlags::WATCHING
                 {
@@ -246,8 +255,8 @@ impl super::ReactiveSystem {
     }
 
     /// Check if a link is still valid
-    pub fn is_valid_link(&self, check_link: LinkKey, sub: NodeKey) -> bool {
-        let mut link = self.nodes[sub].deps_tail;
+    pub fn is_valid_link(&self, check_link: LinkKey, sub: NodeIdx) -> bool {
+        let mut link = self.nodes.hot(sub).deps_tail;
         while let Some(link_key) = link {
             if link_key == check_link {
                 return true;

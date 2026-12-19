@@ -66,7 +66,11 @@ impl ReactiveRuntime {
 
     #[inline]
     pub fn set_active_sub(&self, sub: Option<NodeKey>) -> Option<NodeKey> {
-        self.inner.borrow().set_active_sub(sub)
+        let sys = self.inner.borrow();
+        let next = sub.and_then(|k| sys.nodes.resolve(k));
+        let prev = sys.set_active_sub(next);
+        prev.filter(|&idx| sys.nodes.is_alive(idx))
+            .map(|idx| sys.nodes.key_of(idx))
     }
 
     /// Whether the given node key still refers to a live node.
@@ -77,7 +81,9 @@ impl ReactiveRuntime {
 
     #[inline]
     pub fn restore_acative_sub(&self, sub: Option<NodeKey>) {
-        self.inner.borrow().active_sub.set(sub);
+        let sys = self.inner.borrow();
+        let next = sub.and_then(|k| sys.nodes.resolve(k));
+        sys.active_sub.set(next);
     }
 
     #[inline]
@@ -186,7 +192,12 @@ impl ReactiveRuntime {
 
     /// Location where the given node was created.
     pub fn node_caller(&self, node: NodeKey) -> crate::types::Location {
-        self.inner.borrow().nodes[node].caller
+        let sys = self.inner.borrow();
+        let idx = sys
+            .nodes
+            .resolve(node)
+            .expect("Node accessed after cleanup");
+        sys.nodes.cold(idx).caller
     }
 
     pub fn signal_set<T: 'static>(&self, node: NodeKey, value: T) {
@@ -263,36 +274,38 @@ impl ReactiveRuntime {
     #[inline]
     // Field accessors for internal use
     pub fn current_scope(&self) -> NodeKey {
-        self.inner.borrow().current_scope.get()
+        let sys = self.inner.borrow();
+        sys.nodes.key_of(sys.current_scope.get())
     }
 
     #[inline]
     pub fn active_sub(&self) -> Option<NodeKey> {
-        self.inner.borrow().active_sub.get()
+        let sys = self.inner.borrow();
+        sys.active_sub
+            .get()
+            .filter(|&idx| sys.nodes.is_alive(idx))
+            .map(|idx| sys.nodes.key_of(idx))
     }
 
     #[inline]
     pub fn set_current_scope(&self, scope: NodeKey) {
-        self.inner.borrow().current_scope.set(scope);
+        let sys = self.inner.borrow();
+        let idx = sys.nodes.resolve(scope).unwrap_or(sys.root);
+        sys.current_scope.set(idx);
     }
 
     #[inline]
     /// The root scope node every other node descends from.
     pub fn root(&self) -> NodeKey {
-        self.inner.borrow().root
+        let sys = self.inner.borrow();
+        sys.nodes.key_of(sys.root)
     }
 
     #[inline]
     pub fn on_cleanup<F: FnOnce() + 'static>(&self, f: F) {
-        let current = self.inner.borrow_mut().current_scope.get();
-        if let Some(cleanups) = self.inner.borrow_mut().cleanups.get_mut(current) {
-            cleanups.push(Box::new(f));
-        } else {
-            self.inner
-                .borrow_mut()
-                .cleanups
-                .insert(current, vec![Box::new(f)]);
-        }
+        let mut sys = self.inner.borrow_mut();
+        let current = sys.current_scope.get();
+        sys.cleanups.entry(current).or_default().push(Box::new(f));
     }
 }
 

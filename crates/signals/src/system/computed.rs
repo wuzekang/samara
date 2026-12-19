@@ -1,7 +1,7 @@
 use crate::system::ReactiveSystemRef;
 use crate::types::Location;
 use crate::types::{
-    ComputedNodeInner, ComputedOps, MemoNodeInner, NodeInner, NodeKey, ReactiveFlags, ReactiveNode,
+    ComputedNodeInner, ComputedOps, MemoNodeInner, NodeIdx, NodeInner, NodeKey, ReactiveFlags,
 };
 
 impl super::ReactiveSystem {
@@ -12,15 +12,15 @@ impl super::ReactiveSystem {
         T: PartialEq + 'static,
     {
         let inner: Box<dyn ComputedOps> = Box::new(MemoNodeInner::new(getter));
-
-        let node = self.nodes.insert(ReactiveNode::new(
+        let parent = self.current_scope.get();
+        let (idx, key) = self.nodes.insert(
             NodeInner::Computed(inner),
             ReactiveFlags::NONE,
-            Some(self.current_scope.get()),
+            Some(parent),
             caller,
-        ));
-        self.link_child(node);
-        node
+        );
+        self.link_child(idx);
+        key
     }
 
     /// Create a new computed node (without equality check)
@@ -30,21 +30,21 @@ impl super::ReactiveSystem {
         T: 'static,
     {
         let inner: Box<dyn ComputedOps> = Box::new(ComputedNodeInner::new(getter));
-
-        let node = self.nodes.insert(ReactiveNode::new(
+        let parent = self.current_scope.get();
+        let (idx, key) = self.nodes.insert(
             NodeInner::Computed(inner),
             ReactiveFlags::NONE,
-            Some(self.current_scope.get()),
+            Some(parent),
             caller,
-        ));
-        self.link_child(node);
-        node
+        );
+        self.link_child(idx);
+        key
     }
 
     /// Link the active subscriber to `node` (the tracking tail shared by
     /// computed_track and computed_get).
     #[inline]
-    pub fn link_active_sub(&mut self, node: NodeKey) {
+    pub fn link_active_sub(&mut self, node: NodeIdx) {
         if let Some(sub) = self.active_sub.get() {
             let cycle = self.cycle;
             self.link(node, sub, cycle);
@@ -58,43 +58,49 @@ impl super::ReactiveSystem {
         let mut sys = this.borrow_mut();
         // ensure_fresh may run getters (user code) that dispose this node;
         // linking a removed slot would be an unchecked write.
-        sys.nodes.get(node).expect("Computed accessed after cleanup");
-        sys.link_active_sub(node);
+        let idx = sys
+            .nodes
+            .resolve(node)
+            .expect("Computed accessed after cleanup");
+        sys.link_active_sub(idx);
     }
 
     /// Recompute the computed if dirty, pending, or never evaluated, without
     /// subscribing the active subscriber.
     ///
-    /// Invariant: must run before reading the value via `value_any()`, which
+    /// Invariant: must run before reading the value via `value_ptr()`, which
     /// panics on a never-evaluated node.
     pub fn computed_ensure_fresh(this: &ReactiveSystemRef<Self>, node: NodeKey) {
-        let (flags, deps, subs) = {
+        let (idx, flags, deps, subs) = {
             let sys = this.borrow();
-            let node = sys
+            let idx = sys
                 .nodes
-                .get(node)
+                .resolve(node)
                 .expect("Computed accessed after cleanup");
-            (node.flags, node.deps, node.subs)
+            let hot = *sys.nodes.hot(idx);
+            (idx, hot.flags, hot.deps, hot.subs)
         };
 
         // Check if dirty or pending
         if flags.contains(ReactiveFlags::DIRTY)
             || (flags.contains(ReactiveFlags::PENDING)
-                && (Self::check_dirty(this, deps.unwrap(), node)
+                && (Self::check_dirty(this, deps.unwrap(), idx)
                     || {
-                        this.borrow_mut().nodes[node]
+                        this.borrow_mut()
+                            .nodes
+                            .hot_mut(idx)
                             .flags
                             .remove(ReactiveFlags::PENDING);
                         false
                     }))
         {
-            if Self::update_computed(this, node) {
+            if Self::update_computed(this, idx) {
                 if let Some(subs) = subs {
                     this.borrow_mut().shallow_propagate(subs);
                 }
             }
         } else if flags.is_empty() {
-            Self::update_computed_inner(this, node);
+            Self::update_computed_inner(this, idx);
         }
     }
 
@@ -108,14 +114,14 @@ impl super::ReactiveSystem {
         // nor uninitialized), validate, read, and link in a single lookup + borrow.
         {
             let mut sys = this.borrow_mut();
-            let n = sys
+            let idx = sys
                 .nodes
-                .get(node)
+                .resolve(node)
                 .expect("Computed accessed after cleanup");
-            let flags = n.flags;
+            let flags = sys.nodes.hot(idx).flags;
             if !flags.intersects(ReactiveFlags::DIRTY | ReactiveFlags::PENDING) && !flags.is_empty()
             {
-                let value = match &n.inner {
+                let value = match sys.nodes.inner(idx) {
                     NodeInner::Computed(inner) => {
                         let (ptr, ty) = inner.value_ptr();
                         assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
@@ -123,7 +129,7 @@ impl super::ReactiveSystem {
                     }
                     _ => panic!("Node is not a Computed"),
                 };
-                sys.link_active_sub(node);
+                sys.link_active_sub(idx);
                 return value;
             }
         }
@@ -135,21 +141,19 @@ impl super::ReactiveSystem {
         // gates it — linking a node whose scope was disposed inside
         // ensure_fresh's getters would write into a removed slot.
         let mut sys = this.borrow_mut();
-        let value = {
-            let n = sys
-                .nodes
-                .get(node)
-                .expect("Computed accessed after cleanup");
-            match &n.inner {
-                NodeInner::Computed(inner) => {
-                    let (ptr, ty) = inner.value_ptr();
-                    assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
-                    unsafe { (*(ptr as *const T)).clone() }
-                }
-                _ => panic!("Node is not a Computed"),
+        let idx = sys
+            .nodes
+            .resolve(node)
+            .expect("Computed accessed after cleanup");
+        let value = match sys.nodes.inner(idx) {
+            NodeInner::Computed(inner) => {
+                let (ptr, ty) = inner.value_ptr();
+                assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
+                unsafe { (*(ptr as *const T)).clone() }
             }
+            _ => panic!("Node is not a Computed"),
         };
-        sys.link_active_sub(node);
+        sys.link_active_sub(idx);
         value
     }
 }

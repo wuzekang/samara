@@ -1,14 +1,9 @@
-use ::slotmap::new_key_type;
-use serde::Serialize;
 use std::{any::Any, cell::Cell, fmt::Debug};
 
+mod arena;
 mod refcell;
-mod slotmap;
 
-new_key_type! {
-    pub struct LinkKey;
-    pub struct NodeKey;
-}
+pub use crate::types::arena::{Link, LinkArena, LinkKey, NodeIdx, NodeKey, NodeStore};
 
 /// Zero-sized marker that pins a reactive handle to the thread that created it.
 ///
@@ -131,12 +126,14 @@ impl<T: PartialEq + 'static, F: Fn() -> T + 'static> ComputedOps for MemoNodeInn
     }
 }
 
-/// Borrow state for runtime borrow checking (like RefCell)
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BorrowState {
-    Unused,         // No active borrows
-    Reading(usize), // Number of active read guards
-    Writing,        // Active write guard (exclusive)
+/// Compact borrow state for runtime borrow checking (4 bytes instead of 16).
+/// `0` = unused, `> 0` = active read count, `-1` = active write guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BorrowState(i32);
+
+impl BorrowState {
+    pub const UNUSED: Self = Self(0);
+    const WRITING: Self = Self(-1);
 }
 
 pub struct SignalNode {
@@ -148,58 +145,43 @@ impl SignalNode {
     /// Check if a read borrow is allowed, panic if not
     #[inline]
     pub fn borrow_read_check(&self) {
-        match self.borrow_state.get() {
-            BorrowState::Unused => {
-                self.borrow_state.set(BorrowState::Reading(1));
-            }
-            BorrowState::Reading(count) => {
-                self.borrow_state.set(BorrowState::Reading(count + 1));
-            }
-            BorrowState::Writing => {
-                panic!("Cannot borrow signal as readable while already borrowed as writable");
-            }
+        let state = self.borrow_state.get().0;
+        if state < 0 {
+            panic!("Cannot borrow signal as readable while already borrowed as writable");
         }
+        self.borrow_state.set(BorrowState(state + 1));
     }
 
     /// Check if a write borrow is allowed, panic if not
     #[inline]
     pub fn borrow_write_check(&self) {
-        match self.borrow_state.get() {
-            BorrowState::Unused => {
-                self.borrow_state.set(BorrowState::Writing);
-            }
-            BorrowState::Reading(_) => {
-                panic!("Cannot borrow signal as writable while already borrowed as readable");
-            }
-            BorrowState::Writing => {
-                panic!("Cannot have multiple write guards to the same signal");
-            }
+        let state = self.borrow_state.get().0;
+        if state > 0 {
+            panic!("Cannot borrow signal as writable while already borrowed as readable");
         }
+        if state < 0 {
+            panic!("Cannot have multiple write guards to the same signal");
+        }
+        self.borrow_state.set(BorrowState::WRITING);
     }
 
     /// Release a read borrow
     #[inline]
     pub fn release_read(&self) {
-        match self.borrow_state.get() {
-            BorrowState::Reading(count) if count > 1 => {
-                self.borrow_state.set(BorrowState::Reading(count - 1));
-            }
-            BorrowState::Reading(1) => {
-                self.borrow_state.set(BorrowState::Unused);
-            }
-            _ => panic!("Invalid borrow state during read release"),
+        let state = self.borrow_state.get().0;
+        if state <= 0 {
+            panic!("Invalid borrow state during read release");
         }
+        self.borrow_state.set(BorrowState(state - 1));
     }
 
     /// Release a write borrow
     #[inline]
     pub fn release_write(&self) {
-        match self.borrow_state.get() {
-            BorrowState::Writing => {
-                self.borrow_state.set(BorrowState::Unused);
-            }
-            _ => panic!("Invalid borrow state during write release"),
+        if self.borrow_state.get() != BorrowState::WRITING {
+            panic!("Invalid borrow state during write release");
         }
+        self.borrow_state.set(BorrowState::UNUSED);
     }
 }
 
@@ -241,108 +223,8 @@ impl Debug for NodeInner {
     }
 }
 
-/// Field order is load-bearing — but in the OPPOSITE direction of the
-/// obvious guess: `flags` deliberately sits at the END of the struct.
-/// Nodes are slot-adjacent in the slotmap (slot stride 120 bytes), so
-/// end-of-node flags of consecutive nodes land 8 bytes apart and share
-/// cache lines: the propagate/check_dirty walks mark flags across chain
-/// neighbors, and that accidental density (~8 flags per line) measured
-/// FASTER than packing flags with the link heads at the struct front
-/// (~1 flag per line). `#[repr(C)]` locks this layout so rustc's
-/// unspecified repr(Rust) field reordering cannot silently change it.
-#[derive(Debug, Serialize)]
-#[repr(C)]
-pub struct ReactiveNode {
-    pub inner: NodeInner,
-    pub deps: Option<LinkKey>,
-    pub deps_tail: Option<LinkKey>,
-    pub subs: Option<LinkKey>,
-    pub subs_tail: Option<LinkKey>,
-    pub parent: Option<NodeKey>,
-    pub child: Option<NodeKey>,
-    pub next: Option<NodeKey>,
-    pub prev: Option<NodeKey>,
-    pub flags: ReactiveFlags,
-    #[serde(serialize_with = "serialize_location")]
-    pub caller: Location,
-}
-
-impl ReactiveNode {
-    /// Create a new reactive node with the given inner type, flags, and parent.
-    pub(crate) fn new(
-        inner: NodeInner,
-        flags: ReactiveFlags,
-        parent: Option<NodeKey>,
-        caller: Location,
-    ) -> Self {
-        Self {
-            inner,
-            deps: None,
-            deps_tail: None,
-            subs: None,
-            subs_tail: None,
-            flags,
-            parent,
-            child: None,
-            next: None,
-            prev: None,
-            caller,
-        }
-    }
-
-    /// Swap the effect closure out, leaving `NodeInner::None` in its place.
-    /// The caller must restore it or let it drop (if the node dies during
-    /// the callback, the Box owns and frees the closure). Returns `None`
-    /// when the closure is already swapped out (re-entrant run) or the node
-    /// is not an effect — callers treat it as "skip; the in-flight run
-    /// settles the state".
-    pub(crate) fn take_effect(&mut self) -> Option<Box<dyn FnMut()>> {
-        match std::mem::replace(&mut self.inner, NodeInner::None) {
-            NodeInner::Effect(EffectNode { effect }) => Some(effect),
-            NodeInner::None => None,
-            other => {
-                self.inner = other;
-                None
-            }
-        }
-    }
-
-    /// Swap the computed getter storage out, leaving `NodeInner::None`.
-    /// Same contract as `take_effect`.
-    pub(crate) fn take_computed(&mut self) -> Option<Box<dyn ComputedOps>> {
-        match std::mem::replace(&mut self.inner, NodeInner::None) {
-            NodeInner::Computed(inner) => Some(inner),
-            other => {
-                self.inner = other;
-                None
-            }
-        }
-    }
-}
-
-/// Field order is load-bearing in a non-obvious way: `next_dep` (the
-/// pointer check_dirty's walk chases) deliberately sits at the END of the
-/// struct. Links are slot-adjacent in the slotmap (slot stride 64 bytes),
-/// so consecutive links' next_dep fields land 8 bytes apart and share
-/// cache lines; walking a chain's dep list then touches ~8 links per line.
-/// Reordering "hot fields first" (dep/sub/next_* at offset 0) measurably
-/// regressed the propagation benchmark by ~2%. `#[repr(C)]` locks this
-/// layout against rustc's unspecified repr(Rust) field reordering.
-#[derive(Debug, Clone, Serialize)]
-#[repr(C)]
-pub struct Link {
-    pub version: usize,
-    pub dep: NodeKey,
-    pub sub: NodeKey,
-    pub prev_sub: Option<LinkKey>,
-    pub next_sub: Option<LinkKey>,
-    pub prev_dep: Option<LinkKey>,
-    pub next_dep: Option<LinkKey>,
-}
-
 pub use crate::flags::ReactiveFlags;
 
 pub use crate::types::refcell::RefCell;
 
 pub use crate::types::refcell::{Location, caller, serialize_location};
-pub use crate::types::slotmap::UnsafeSlotMap;

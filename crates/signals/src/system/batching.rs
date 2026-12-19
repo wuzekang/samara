@@ -28,8 +28,12 @@ impl super::ReactiveSystem {
 
     /// End the current batch and flush if needed
     pub fn end_batch(this: &ReactiveSystemRef<Self>) {
-        this.borrow_mut().batch_depth -= 1;
-        if this.borrow_mut().batch_depth == 0 {
+        let should_flush = {
+            let mut sys = this.borrow_mut();
+            sys.batch_depth -= 1;
+            sys.batch_depth == 0
+        };
+        if should_flush {
             Self::flush(this);
         }
     }

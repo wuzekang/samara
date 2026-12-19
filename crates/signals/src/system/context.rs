@@ -27,7 +27,6 @@ impl ReactiveSystem {
         let current = self.current_scope.get();
         self.contexts
             .entry(current)
-            .unwrap()
             .or_default()
             .insert(TypeId::of::<T>(), Rc::new(value) as Rc<dyn Any>);
     }
@@ -63,12 +62,12 @@ impl ReactiveSystem {
         loop {
             if let Some(value) = self
                 .contexts
-                .get(current)
+                .get(&current)
                 .and_then(|contexts| contexts.get(&type_id))
             {
                 return value.downcast_ref::<T>().cloned();
             }
-            match self.nodes[current].parent {
+            match self.nodes.cold(current).parent {
                 Some(parent) => current = parent,
                 None => return None,
             }
@@ -97,12 +96,12 @@ impl ReactiveSystem {
         // Walk parent chain to check for context existence
         let mut current = self.current_scope.get();
         loop {
-            if let Some(contexts) = self.contexts.get(current)
+            if let Some(contexts) = self.contexts.get(&current)
                 && contexts.contains_key(&type_id)
             {
                 return true;
             }
-            match self.nodes[current].parent {
+            match self.nodes.cold(current).parent {
                 Some(parent) => current = parent,
                 None => return false,
             }
@@ -114,7 +113,7 @@ impl ReactiveSystem {
     /// "inherited".
     pub fn has_local_context<T: 'static>(&self) -> bool {
         self.contexts
-            .get(self.current_scope.get())
+            .get(&self.current_scope.get())
             .is_some_and(|contexts| contexts.contains_key(&TypeId::of::<T>()))
     }
 }

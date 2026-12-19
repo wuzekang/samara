@@ -1,8 +1,7 @@
 use crate::types::{
-    Link, LinkKey, NodeInner, NodeKey, ReactiveFlags, ReactiveNode, RefCell, UnsafeSlotMap, caller,
+    LinkArena, LinkKey, NodeIdx, NodeInner, NodeKey, NodeStore, ReactiveFlags, RefCell, caller,
 };
 use serde::Serialize;
-use slotmap::SparseSecondaryMap;
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 mod batching;
@@ -14,12 +13,9 @@ mod links;
 mod propagation;
 mod signal;
 
-type NodeMap = UnsafeSlotMap<NodeKey, ReactiveNode>;
-type LinkMap = UnsafeSlotMap<LinkKey, Link>;
-
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 pub struct ReactiveSystem {
-    pub cycle: usize,
+    pub cycle: u32,
     pub run_depth: usize,
     pub batch_depth: usize,
     pub notify_index: usize,
@@ -28,42 +24,43 @@ pub struct ReactiveSystem {
     pub queued: Vec<NodeKey>,
     #[serde(skip)]
     pub stack: Vec<LinkKey>,
-    pub root: NodeKey,
+    pub root: NodeIdx,
     #[serde(skip)]
-    pub active_sub: Cell<Option<NodeKey>>,
+    pub active_sub: Cell<Option<NodeIdx>>,
     #[serde(skip)]
-    pub current_scope: Cell<NodeKey>,
-    pub nodes: NodeMap,
-    pub links: LinkMap,
+    pub current_scope: Cell<NodeIdx>,
+    pub nodes: NodeStore,
+    pub links: LinkArena,
     #[serde(skip)]
-    pub cleanups: SparseSecondaryMap<NodeKey, Vec<Box<dyn FnOnce()>>>,
+    pub cleanups: HashMap<NodeIdx, Vec<Box<dyn FnOnce()>>>,
     #[serde(skip)]
-    pub contexts: SparseSecondaryMap<NodeKey, HashMap<std::any::TypeId, Rc<dyn std::any::Any>>>,
+    pub contexts: HashMap<NodeIdx, HashMap<std::any::TypeId, Rc<dyn std::any::Any>>>,
 }
 
 impl ReactiveSystem {
     pub fn new() -> Self {
-        let mut nodes: NodeMap = Default::default();
-        let links: LinkMap = Default::default();
-        let cleanups = SparseSecondaryMap::new();
-        let contexts = SparseSecondaryMap::new();
+        let mut nodes = NodeStore::default();
+        let links = LinkArena::default();
 
-        // Create root scope node (no parent, so scope = None)
-        let root = nodes.insert(ReactiveNode::new(
-            NodeInner::None,
-            ReactiveFlags::NONE,
-            None,
-            caller(),
-        ));
+        // Create root scope node (no parent, so parent = None)
+        let (root, _root_key) =
+            nodes.insert(NodeInner::None, ReactiveFlags::NONE, None, caller());
 
         Self {
+            cycle: 0,
+            run_depth: 0,
+            batch_depth: 0,
+            notify_index: 0,
+            queued_length: 0,
+            queued: Vec::new(),
+            stack: Vec::new(),
             root,
+            active_sub: Cell::new(None),
             current_scope: Cell::new(root),
             nodes,
             links,
-            cleanups,
-            contexts,
-            ..Default::default()
+            cleanups: HashMap::new(),
+            contexts: HashMap::new(),
         }
     }
 }

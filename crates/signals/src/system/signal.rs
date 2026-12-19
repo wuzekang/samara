@@ -2,7 +2,7 @@ use crate::system::ReactiveSystemRef;
 use crate::types::Location;
 use crate::{
     flags::ReactiveFlags,
-    types::{NodeInner, NodeKey, ReactiveNode, SignalNode},
+    types::{NodeIdx, NodeInner, NodeKey, SignalNode},
 };
 
 impl super::ReactiveSystem {
@@ -10,66 +10,77 @@ impl super::ReactiveSystem {
     pub fn signal_new<T: 'static>(&mut self, initial: T, caller: Location) -> NodeKey {
         use crate::types::BorrowState;
         use std::cell::Cell;
-        let node = self.nodes.insert(ReactiveNode::new(
+        let parent = self.current_scope.get();
+        let (idx, key) = self.nodes.insert(
             NodeInner::Signal(SignalNode {
                 value: Box::new(initial),
-                borrow_state: Cell::new(BorrowState::Unused),
+                borrow_state: Cell::new(BorrowState::UNUSED),
             }),
             ReactiveFlags::MUTABLE,
-            Some(self.current_scope.get()),
+            Some(parent),
             caller,
-        ));
-        self.link_child(node);
-        node
+        );
+        self.link_child(idx);
+        key
     }
 
     /// Get a signal from node key
     #[inline]
     pub fn signal(&mut self, node: NodeKey) -> &mut SignalNode {
-        let NodeInner::Signal(signal) = &mut self
+        let idx = self
             .nodes
-            .get_mut(node)
-            .expect("Signal accessed after cleanup")
-            .inner
-        else {
+            .resolve(node)
+            .expect("Signal accessed after cleanup");
+        self.signal_by_idx(idx)
+    }
+
+    #[inline]
+    fn signal_by_idx(&mut self, idx: NodeIdx) -> &mut SignalNode {
+        let NodeInner::Signal(signal) = self.nodes.inner_mut(idx) else {
             panic!("Node is not a Signal");
         };
-        return signal;
+        signal
     }
 
     /// Track a signal access for reactive dependencies
     #[inline]
     pub fn signal_track(&mut self, node: NodeKey) {
-        if self
+        let idx = self
             .nodes
-            .get(node)
-            .expect("Signal accessed after cleanup")
-            .flags
-            .contains(crate::types::ReactiveFlags::DIRTY)
-        {
-            self.update_signal(node);
-            let subs = self.nodes[node].subs;
-            if let Some(subs) = subs {
+            .resolve(node)
+            .expect("Signal accessed after cleanup");
+        self.signal_track_idx(idx);
+    }
+
+    #[inline]
+    fn signal_track_idx(&mut self, idx: NodeIdx) {
+        let hot = *self.nodes.hot(idx);
+        if hot.flags.contains(ReactiveFlags::DIRTY) {
+            self.update_signal(idx);
+            if let Some(subs) = hot.subs {
                 self.propagate(subs, false);
             }
         }
         let mut sub = self.active_sub.get();
-        while let Some(sub_key) = sub {
-            if self.nodes[sub_key].flags.intersects(
-                crate::types::ReactiveFlags::MUTABLE | crate::types::ReactiveFlags::WATCHING,
-            ) {
-                self.link(node, sub_key, self.cycle);
+        while let Some(sub_idx) = sub {
+            if self
+                .nodes
+                .hot(sub_idx)
+                .flags
+                .intersects(ReactiveFlags::MUTABLE | ReactiveFlags::WATCHING)
+            {
+                self.link(idx, sub_idx, self.cycle);
                 break;
             }
-            sub = if let Some(deps) = self.nodes[sub_key].subs {
-                Some(self.links[deps].sub)
-            } else {
-                None
-            }
+            sub = self
+                .nodes
+                .hot(sub_idx)
+                .subs
+                .map(|deps| self.links[deps].sub);
         }
     }
 
-    /// Get a signal value (with tracking)
+    /// Get a signal value (without tracking)
     #[inline]
     pub fn signal_get<T: 'static + Clone>(&mut self, node: NodeKey) -> T {
         let signal = self.signal(node);
@@ -88,36 +99,12 @@ impl super::ReactiveSystem {
     /// cost an extra borrow per read).
     #[inline]
     pub fn signal_get_tracked<T: 'static + Clone>(&mut self, node: NodeKey) -> T {
-        // --- track (signal_track body; no user code runs inside) ---
-        if self
+        let idx = self
             .nodes
-            .get(node)
-            .expect("Signal accessed after cleanup")
-            .flags
-            .contains(crate::types::ReactiveFlags::DIRTY)
-        {
-            self.update_signal(node);
-            let subs = self.nodes[node].subs;
-            if let Some(subs) = subs {
-                self.propagate(subs, false);
-            }
-        }
-        let mut sub = self.active_sub.get();
-        while let Some(sub_key) = sub {
-            if self.nodes[sub_key].flags.intersects(
-                crate::types::ReactiveFlags::MUTABLE | crate::types::ReactiveFlags::WATCHING,
-            ) {
-                self.link(node, sub_key, self.cycle);
-                break;
-            }
-            sub = if let Some(deps) = self.nodes[sub_key].subs {
-                Some(self.links[deps].sub)
-            } else {
-                None
-            }
-        }
-        // --- read (signal_get body) ---
-        let signal = self.signal(node);
+            .resolve(node)
+            .expect("Signal accessed after cleanup");
+        self.signal_track_idx(idx);
+        let signal = self.signal_by_idx(idx);
         signal.borrow_read_check();
         let value = signal
             .value
@@ -131,26 +118,25 @@ impl super::ReactiveSystem {
     /// Notify subscribers of a signal change
     #[inline]
     pub fn signal_notify(this: &ReactiveSystemRef<Self>, node: NodeKey) {
-        let subs = {
+        let should_flush = {
             let mut sys = this.borrow_mut();
-            let node = sys
+            let idx = sys
                 .nodes
-                .get_mut(node)
+                .resolve(node)
                 .expect("Signal accessed after cleanup");
-            node.flags = ReactiveFlags::MUTABLE | ReactiveFlags::DIRTY;
-            node.subs
-        };
-
-        if let Some(subs) = subs {
-            let should_flush = {
-                let mut sys = this.borrow_mut();
+            let hot = sys.nodes.hot_mut(idx);
+            hot.flags = ReactiveFlags::MUTABLE | ReactiveFlags::DIRTY;
+            if let Some(subs) = hot.subs {
                 let inner_write = sys.run_depth > 0;
                 sys.propagate(subs, inner_write);
                 sys.batch_depth == 0
-            };
-            if should_flush {
-                Self::flush(this);
+            } else {
+                false
             }
+        };
+
+        if should_flush {
+            Self::flush(this);
         }
     }
 
@@ -171,17 +157,33 @@ impl super::ReactiveSystem {
     /// Set a signal value
     #[inline]
     pub fn signal_set<T: 'static>(this: &ReactiveSystemRef<Self>, node: NodeKey, value: T) {
-        {
+        let should_flush = {
             let mut sys = this.borrow_mut();
-            let signal = sys.signal(node);
+            let idx = sys
+                .nodes
+                .resolve(node)
+                .expect("Signal accessed after cleanup");
+            let signal = sys.signal_by_idx(idx);
             signal.borrow_write_check();
             *signal
                 .value
                 .downcast_mut::<T>()
                 .expect("Signal type mismatch") = value;
             signal.release_write();
+
+            let hot = sys.nodes.hot_mut(idx);
+            hot.flags = ReactiveFlags::MUTABLE | ReactiveFlags::DIRTY;
+            if let Some(subs) = hot.subs {
+                let inner_write = sys.run_depth > 0;
+                sys.propagate(subs, inner_write);
+                sys.batch_depth == 0
+            } else {
+                false
+            }
+        };
+        if should_flush {
+            Self::flush(this);
         }
-        Self::signal_notify(this, node);
     }
 
     /// Update a signal value
@@ -205,18 +207,30 @@ impl super::ReactiveSystem {
         let slot = taken.downcast_mut::<T>().expect("Signal type mismatch");
         f(slot);
 
-        {
+        let should_flush = {
             let mut sys = this.borrow_mut();
-            if !sys.nodes.contains_key(node) {
+            let Some(idx) = sys.nodes.resolve(node) else {
                 // The owning scope was disposed inside f; `taken` still owns
                 // the value and frees it when dropped on return.
                 return;
-            }
-            let signal = sys.signal(node);
+            };
+            let signal = sys.signal_by_idx(idx);
             signal.value = taken;
             signal.release_write();
+
+            let hot = sys.nodes.hot_mut(idx);
+            hot.flags = ReactiveFlags::MUTABLE | ReactiveFlags::DIRTY;
+            if let Some(subs) = hot.subs {
+                let inner_write = sys.run_depth > 0;
+                sys.propagate(subs, inner_write);
+                sys.batch_depth == 0
+            } else {
+                false
+            }
+        };
+        if should_flush {
+            Self::flush(this);
         }
-        Self::signal_notify(this, node);
     }
 
     /// Check if a read borrow is allowed, panic if not
