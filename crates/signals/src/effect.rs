@@ -283,6 +283,7 @@ pub fn count() -> (usize, usize) {
     REACTIVE_SYSTEM.with(|ctx| ctx.count())
 }
 
+#[cfg(feature = "serde")]
 pub fn serialize() -> String {
     REACTIVE_SYSTEM.with(|ctx| serde_json::ser::to_string(ctx).unwrap())
 }

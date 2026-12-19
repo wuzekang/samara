@@ -1,5 +1,6 @@
+#[cfg(feature = "serde")]
 use serde::Serializer;
-#[cfg(debug_assertions)]
+#[cfg(all(feature = "serde", debug_assertions))]
 use serde::ser::SerializeStruct;
 #[cfg(debug_assertions)]
 use std::cell::{Cell, RefCell as StdRefCell};
@@ -23,7 +24,7 @@ pub fn caller() -> Location {
     std::panic::Location::caller()
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(feature = "serde", debug_assertions))]
 pub fn serialize_location<S>(location: &Location, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
@@ -42,7 +43,7 @@ pub type Location = ();
 #[inline(always)]
 pub fn caller() -> () {}
 
-#[cfg(not(debug_assertions))]
+#[cfg(all(feature = "serde", not(debug_assertions)))]
 pub fn serialize_location<S>(_: &Location, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,

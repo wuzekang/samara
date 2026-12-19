@@ -199,9 +199,41 @@ fn test_clean_constructors_and_metadata_symmetry() {
 
 #[test]
 fn test_resource_is_copy_clone_debug() {
-    let r = resource(|| async { 42i32 });
+    let r = resource(|_task| {}, || async { 42i32 });
     let r_copy = r;
     let r_clone = r.clone();
     assert_eq!(r_copy.loading.get_untracked(), r_clone.loading.get_untracked());
     assert!(format!("{r:?}").starts_with("Resource"));
+}
+
+#[test]
+fn test_scoped_future_sync_poll_and_cancel_under_miri() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let fut_slot = Rc::new(RefCell::new(None));
+    let fut_slot_clone = fut_slot.clone();
+    let sc = scope(move || {
+        provide_context(123i32);
+        *fut_slot_clone.borrow_mut() = Some(scoped_future(async {
+            use_context::<i32>().unwrap()
+        }));
+    });
+
+    let mut fut = fut_slot.borrow_mut().take().unwrap();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(Some(123)));
+    sc.dispose();
+
+    // Verify immediate cancellation when disposed before polling.
+    let cancelled_slot = Rc::new(RefCell::new(None));
+    let cancelled_slot_clone = cancelled_slot.clone();
+    let sc2 = scope(move || {
+        *cancelled_slot_clone.borrow_mut() = Some(scoped_future(async { 999i32 }));
+    });
+    sc2.dispose();
+    let mut fut2 = cancelled_slot.borrow_mut().take().unwrap();
+    assert_eq!(Pin::new(&mut fut2).poll(&mut cx), Poll::Ready(None));
 }

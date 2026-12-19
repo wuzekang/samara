@@ -1,5 +1,4 @@
 use std::ops::{BitAnd, BitAndAssign, BitOr, Not};
-use serde::Serialize;
 
 /// Reactive node flags stored as a bitset for efficient operations.
 ///
@@ -11,7 +10,8 @@ use serde::Serialize;
 /// - Bit 4: DIRTY - Node needs recomputation
 /// - Bit 5: PENDING - Node is queued for update
 /// - Bits 6-7: Reserved for future use
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ReactiveFlags(pub u8);
 
 impl ReactiveFlags {

@@ -15,10 +15,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test (debug)
-        run: cargo test --workspace
-      - name: Test (release)
-        run: cargo test --release --workspace
+      - name: Test (debug, default & all features)
+        run: |
+          cargo test --workspace
+          cargo test --workspace --all-features
+      - name: Test (release, all features)
+        run: cargo test --release --workspace --all-features
       - name: Bench compiles
         run: cargo bench --no-run
 

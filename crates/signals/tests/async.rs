@@ -1,380 +1,243 @@
-use samara_signals::*;
-use std::cell::RefCell;
+use samara_signals::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::future::pending;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::task::LocalSet;
 
-#[tokio::test]
-async fn test_spawn_basic() {
-    let sig = signal(0);
-
-    spawn(async move {
-        sig.set(42);
-    });
-
-    join().await;
-    assert_eq!(sig.get(), 42);
+fn spawn_local_task(task: ScopedTask) {
+    tokio::task::spawn_local(task);
 }
 
 #[tokio::test]
-async fn test_signal_access_from_async() {
-    let count = signal(0);
-    let result = signal(0);
+async fn test_scoped_future_preserves_scope_across_await() {
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let cleaned = Arc::new(AtomicBool::new(false));
+            let cleaned_clone = cleaned.clone();
+            let observed = Rc::new(Cell::new(0i32));
+            let observed_clone = observed.clone();
 
-    count.set(21);
+            let sc = scope(move || {
+                provide_context(42i32);
 
-    spawn(async move {
-        let c = count.get();
-        result.set(c * 2);
-    });
+                let fut = scoped_future(async move {
+                    let first = use_context::<i32>().unwrap();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let second = use_context::<i32>().unwrap();
+                    on_cleanup(move || {
+                        cleaned_clone.store(true, Ordering::SeqCst);
+                    });
+                    observed_clone.set(first + second);
+                    first + second
+                });
 
-    join().await;
-    assert_eq!(result.get(), 42);
-}
-
-#[tokio::test]
-async fn test_context_access_from_async() {
-    scope(|| {
-        provide_context(42i32);
-
-        spawn(async move {
-            let ctx = use_context::<i32>().unwrap();
-            assert_eq!(ctx, 42);
-        });
-    });
-    join().await;
-}
-
-#[tokio::test]
-async fn test_on_cleanup_from_async() {
-    let cleaned = Arc::new(AtomicBool::new(false));
-    let cleaned_clone = cleaned.clone();
-
-    let s = scope(move || {
-        spawn(async move {
-            on_cleanup(move || {
-                cleaned_clone.store(true, Ordering::SeqCst);
+                tokio::task::spawn_local(async move {
+                    assert_eq!(fut.await, Some(84));
+                });
             });
-        });
-    });
-    join().await;
 
-    // Manually dispose the scope to trigger cleanup
-    s.dispose();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(observed.get(), 84);
+            assert!(!cleaned.load(Ordering::SeqCst));
 
-    // Scope disposal should trigger cleanup
-    assert!(cleaned.load(Ordering::SeqCst));
+            sc.dispose();
+            assert!(cleaned.load(Ordering::SeqCst));
+        })
+        .await;
 }
 
 #[tokio::test]
-async fn test_effect_with_spawn() {
-    let count = signal(0);
-    let result = signal(0);
+async fn test_scoped_future_cancels_and_wakes_on_scope_dispose() {
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let dropped_clone = dropped.clone();
 
-    effect(move || {
-        let count = count;
-        let result = result;
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
 
-        spawn(async move {
-            let c = count.get();
-            result.set(c * 2);
-        });
-    });
+            let handle_slot: Rc<RefCell<Option<tokio::task::JoinHandle<Option<()>>>>> =
+                Rc::new(RefCell::new(None));
+            let handle_slot_clone = handle_slot.clone();
 
-    count.set(21);
-    join().await;
-
-    assert_eq!(result.get(), 42);
-}
-
-#[tokio::test]
-async fn test_multiple_spawn() {
-    let sig1 = signal(0);
-    let sig2 = signal(0);
-    let sig3 = signal(0);
-
-    spawn(async move {
-        sig1.set(1);
-    });
-
-    spawn(async move {
-        sig2.set(2);
-    });
-
-    spawn(async move {
-        sig3.set(3);
-    });
-
-    join().await;
-    assert_eq!(sig1.get(), 1);
-    assert_eq!(sig2.get(), 2);
-    assert_eq!(sig3.get(), 3);
-}
-
-#[tokio::test]
-async fn test_nested_spawn() {
-    let result = signal(0);
-
-    spawn(async move {
-        spawn(async move {
-            result.set(42);
-        });
-    });
-
-    join().await;
-    assert_eq!(result.get(), 42);
-}
-
-#[tokio::test]
-async fn test_async_with_computed() {
-    let source = signal(10);
-    let comp = computed(move |_| source.get() * 2);
-    let result = signal(0);
-
-    spawn(async move {
-        let val = comp.get();
-        result.set(val);
-    });
-
-    join().await;
-    assert_eq!(result.get(), 20);
-}
-
-#[tokio::test]
-async fn test_async_task_cleanup_on_scope_dispose() {
-    let cleaned = Arc::new(AtomicBool::new(false));
-    let cleaned_clone = cleaned.clone();
-
-    let s = scope(move || {
-        spawn(async move {
-            on_cleanup(move || {
-                cleaned_clone.store(true, Ordering::SeqCst);
+            let sc = scope(move || {
+                let guard = DropFlag(dropped_clone);
+                let fut = scoped_future(async move {
+                    let _keep = guard;
+                    // Never resolves on its own; only scope disposal wakes it.
+                    pending::<()>().await;
+                });
+                *handle_slot_clone.borrow_mut() = Some(tokio::task::spawn_local(fut));
             });
-        });
-    });
 
-    join().await;
-    s.dispose();
+            // Yield so the spawned future gets polled once and parks on `pending()`.
+            tokio::task::yield_now().await;
+            assert!(!dropped.load(Ordering::SeqCst));
 
-    assert!(cleaned.load(Ordering::SeqCst));
+            sc.dispose();
+
+            let handle = handle_slot.borrow_mut().take().unwrap();
+            let outcome = tokio::time::timeout(Duration::from_millis(200), handle)
+                .await
+                .expect("disposing scope must wake parked ScopedFuture")
+                .unwrap();
+
+            assert_eq!(outcome, None);
+            assert!(dropped.load(Ordering::SeqCst));
+        })
+        .await;
 }
 
 #[tokio::test]
-async fn test_effect_dispose_with_spawn() {
-    let result = Arc::new(AtomicI32::new(0));
-    let ran = Arc::new(AtomicBool::new(false));
+async fn test_scoped_future_does_not_leak_tracking_across_await() {
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let sync_dep = signal(0i32);
+            let async_signal = signal(10i32);
+            let effect_runs = Rc::new(Cell::new(0usize));
+            let effect_runs_clone = effect_runs.clone();
 
-    let result_clone = result.clone();
-    let ran_clone = ran.clone();
+            let _e = effect(move || {
+                let _ = sync_dep.get();
+                effect_runs_clone.set(effect_runs_clone.get() + 1);
 
-    effect(move || {
-        let result = result_clone.clone();
-        let ran = ran_clone.clone();
+                let fut = scoped_future(async move {
+                    tokio::task::yield_now().await;
+                    // Reading a signal after `.await` must NOT subscribe the enclosing effect.
+                    let _ = async_signal.get();
+                });
+                tokio::task::spawn_local(async move {
+                    let _ = fut.await;
+                });
+            });
 
-        spawn(async move {
-            ran.store(true, Ordering::SeqCst);
-            result.store(42, Ordering::SeqCst);
-        });
-    });
-
-    join().await;
-
-    assert_eq!(result.load(Ordering::SeqCst), 42);
-    assert!(ran.load(Ordering::SeqCst));
-
-    // Dispose the current scope (which includes the effect)
-    cleanup();
-
-    // Reset and trigger again - effect should not run
-    ran.store(false, Ordering::SeqCst);
-
-    // Effect should not have run again after disposal
-    assert!(!ran.load(Ordering::SeqCst));
-}
-
-#[tokio::test]
-async fn test_spawn_preserves_context_multiple_polls() {
-    let count = signal(0);
-    let result = signal(0);
-
-    effect(move || {
-        let count = count;
-        let result = result;
-
-        spawn(async move {
-            // First read
-            let c1 = count.get();
-
-            // Simulate some async work (await point)
+            assert_eq!(effect_runs.get(), 1);
             tokio::time::sleep(Duration::from_millis(10)).await;
 
-            // Second read after await - context should still be preserved
-            let c2 = count.get();
+            // Updating `async_signal` must not cause a ghost re-run of `_e`.
+            async_signal.set(20);
+            assert_eq!(effect_runs.get(), 1);
 
-            result.set(c1 + c2);
-        });
-    });
-
-    count.set(10);
-    join().await;
-
-    assert_eq!(result.get(), 20);
+            // Updating `sync_dep` still triggers `_e`.
+            sync_dep.set(1);
+            assert_eq!(effect_runs.get(), 2);
+        })
+        .await;
 }
 
 #[tokio::test]
-async fn test_multiple_async_tasks_in_effect() {
-    let sum = signal(0);
-    provide_context(1);
-    effect(move || {
-        let sum = sum;
-
-        // Spawn multiple tasks
-        for i in 1..=5 {
-            spawn(async move { *sum.write() += i + use_context::<i32>().unwrap() });
-        }
-    });
-
-    join().await;
-
-    // Should sum 1+2+3+4+5 = 15
-    assert_eq!(sum.get(), 20);
-}
-
-#[tokio::test]
-async fn test_multiple_async_tasks_in_effect_tokio() {
-    let sum = signal(0);
-    provide_context(1);
-    effect(move || {
-        let sum = sum;
-
-        // Spawn multiple tasks
-        for i in 1..=5 {
-            spawn(async move {
-                tokio::time::sleep(Duration::from_millis(i as u64)).await;
-                *sum.write() += i + use_context::<i32>().unwrap()
+async fn test_scoped_future_restores_context_on_panic() {
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let outer = scope(|| {
+                provide_context(99i32);
             });
-        }
-    });
+            let inner = scope(|| {
+                provide_context(1i32);
+            });
 
-    join().await;
+            let fut_slot = Rc::new(RefCell::new(None));
+            let fut_slot_clone = fut_slot.clone();
+            let sc = scope(move || {
+                provide_context(7i32);
+                *fut_slot_clone.borrow_mut() = Some(scoped_future(async move {
+                    assert_eq!(use_context::<i32>(), Some(7));
+                    panic!("boom in polled future");
+                }));
+            });
 
-    // Should sum 1+2+3+4+5 = 15
-    assert_eq!(sum.get(), 20);
+            let before_scope = current_scope();
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let mut fut = fut_slot.borrow_mut().take().unwrap();
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(&waker);
+                let _ = std::pin::Pin::new(&mut fut).poll(&mut cx);
+            }));
+            assert!(res.is_err());
+            assert_eq!(current_scope(), before_scope);
+
+            sc.dispose();
+            inner.dispose();
+            outer.dispose();
+        })
+        .await;
 }
 
 #[tokio::test]
-async fn test_async_race_condition() {
-    let s = signal(vec![]);
+async fn test_resource_fetches_refetches_and_prevents_stale_race() {
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let user_id = signal(1i32);
+            let r = resource(spawn_local_task, move || {
+                let id = user_id.get(); // tracked synchronously
+                async move {
+                    // Request 1 is slow (120ms); request 2 is fast (10ms).
+                    let delay = if id == 1 { 120 } else { 10 };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    id * 10
+                }
+            });
 
-    scope(move || {
-        spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            s.write().push(200);
-        });
+            assert_eq!(r.value.get(), None);
+            assert!(r.loading.get());
 
-        spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            s.write().push(100);
-        });
-    })
-    .dispose();
+            // Change dependency while request 1 is still in flight -> cancels request 1.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            user_id.set(2);
+            assert!(r.loading.get());
 
-    scope(move || {
-        spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            s.write().push(2);
-        });
-
-        spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            s.write().push(1);
-        });
-    });
-
-    join().await;
-
-    assert_eq!(s.get(), vec![1, 2]);
-}
-
-#[tokio::test]
-async fn test_async_resource() {
-    let s = signal(1);
-
-    let Resource { value, loading } = resource(move || async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        s.get() * 2
-    });
-
-    assert_eq!(value.get(), None);
-    assert_eq!(loading.get(), true);
-
-    s.set(2);
-
-    assert_eq!(value.get(), None);
-    assert_eq!(loading.get(), true);
-
-    join().await;
-
-    assert_eq!(value.get(), Some(4));
-    assert_eq!(loading.get(), false);
-
-    s.set(3);
-    assert_eq!(value.get(), Some(4));
-    assert!(loading.get()); // 重取期间 loading 回到 true,旧值保留
-
-    join().await;
-    assert_eq!(value.get(), Some(6));
-    assert!(!loading.get());
-}
-
-#[tokio::test]
-async fn test_resource_fetches_initially() {
-    let r = resource(|| async { 42 });
-    assert!(r.loading.get());
-    join().await;
-    assert_eq!(r.value.get(), Some(42));
-    assert!(!r.loading.get());
-}
-
-#[tokio::test]
-async fn test_resource_refetches_on_source_change() {
-    let src = signal(1i32);
-    let r = resource(move || {
-        let n = src.get(); // tracked
-        async move { n * 2 }
-    });
-    join().await;
-    assert_eq!(r.value.get(), Some(2));
-
-    src.set(5);
-    // 重取同步开始:loading 回到 true,旧值保留
-    assert!(r.loading.get());
-    assert_eq!(r.value.get(), Some(2));
-    join().await;
-    assert_eq!(r.value.get(), Some(10));
-    assert!(!r.loading.get());
+            // Wait long enough for request 2 to finish, and even past request 1's old deadline.
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            assert_eq!(r.value.get(), Some(20));
+            assert!(!r.loading.get());
+        })
+        .await;
 }
 
 #[tokio::test]
 async fn test_resource_notifies_value_readers() {
-    let src = signal(1i32);
-    let r = resource(move || {
-        let n = src.get();
-        async move { n * 2 }
-    });
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let src = signal(1i32);
+            let r = resource(spawn_local_task, move || {
+                let n = src.get();
+                async move {
+                    tokio::task::yield_now().await;
+                    n * 2
+                }
+            });
 
-    let seen = Rc::new(RefCell::new(Vec::<Option<i32>>::new()));
-    let seen_clone = seen.clone();
-    let _e = effect(move || {
-        seen_clone.borrow_mut().push(r.value.get());
-    });
-    assert_eq!(*seen.borrow(), vec![None]);
+            let seen = Rc::new(RefCell::new(Vec::<Option<i32>>::new()));
+            let seen_clone = seen.clone();
+            let _e = effect(move || {
+                seen_clone.borrow_mut().push(r.value.get());
+            });
+            assert_eq!(*seen.borrow(), vec![None]);
 
-    join().await; // 首次取数完成
-    assert_eq!(*seen.borrow(), vec![None, Some(2)]);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(*seen.borrow(), vec![None, Some(2)]);
 
-    src.set(5);
-    join().await; // 重取完成
-    assert_eq!(*seen.borrow(), vec![None, Some(2), Some(10)]);
+            src.set(5);
+            assert!(r.loading.get());
+            assert_eq!(r.value.get(), Some(2)); // previous value retained while refetching
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!r.loading.get());
+            assert_eq!(*seen.borrow(), vec![None, Some(2), Some(10)]);
+        })
+        .await;
 }

@@ -2,8 +2,6 @@ use crate::system::ReactiveSystemRef;
 use crate::types::{Location, RefCell};
 use crate::{NodeKey, system::ReactiveSystem};
 
-pub mod executor;
-
 thread_local! {
     pub static REACTIVE_SYSTEM: ReactiveRuntime = ReactiveRuntime::new();
 }
@@ -363,6 +361,7 @@ impl ReactiveRuntime {
 }
 
 // Implement Serialize for ReactiveRuntime by serializing the inner ReactiveSystem
+#[cfg(feature = "serde")]
 impl serde::Serialize for ReactiveRuntime {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

@@ -1,7 +1,6 @@
 use crate::types::{
     LinkArena, LinkKey, NodeIdx, NodeInner, NodeKey, NodeStore, ReactiveFlags, RefCell, caller,
 };
-use serde::Serialize;
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 mod batching;
@@ -13,27 +12,27 @@ mod links;
 mod propagation;
 mod signal;
 
-#[derive(Serialize)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ReactiveSystem {
     pub cycle: u32,
     pub run_depth: usize,
     pub batch_depth: usize,
     pub notify_index: usize,
     pub queued_length: usize,
-    #[serde(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub queued: Vec<NodeKey>,
-    #[serde(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub stack: Vec<LinkKey>,
     pub root: NodeIdx,
-    #[serde(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub active_sub: Cell<Option<NodeIdx>>,
-    #[serde(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub current_scope: Cell<NodeIdx>,
     pub nodes: NodeStore,
     pub links: LinkArena,
-    #[serde(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub cleanups: HashMap<NodeIdx, Vec<Box<dyn FnOnce()>>>,
-    #[serde(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub contexts: HashMap<NodeIdx, HashMap<std::any::TypeId, Rc<dyn std::any::Any>>>,
 }
 

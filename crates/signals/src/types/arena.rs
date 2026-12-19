@@ -1,14 +1,19 @@
 use std::num::NonZeroU32;
 use std::ops::{Index, IndexMut};
 
+#[cfg(feature = "serde")]
 use serde::ser::SerializeSeq;
+#[cfg(feature = "serde")]
 use serde::{Serialize, Serializer};
 
 use crate::flags::ReactiveFlags;
-use crate::types::{Location, NodeInner, serialize_location};
+#[cfg(feature = "serde")]
+use crate::types::serialize_location;
+use crate::types::{Location, NodeInner};
 
 /// Compact 32-bit link index (1-based so `Option<LinkKey>` is 4 bytes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct LinkKey(NonZeroU32);
 
 impl LinkKey {
@@ -26,7 +31,8 @@ impl LinkKey {
 }
 
 /// Compact 32-bit internal node index (1-based so `Option<NodeIdx>` is 4 bytes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct NodeIdx(NonZeroU32);
 
 impl NodeIdx {
@@ -47,7 +53,8 @@ impl NodeIdx {
 ///
 /// The `idx` gives O(1) array indexing while `gen` (always odd for live nodes,
 /// 0 for null/default) catches use-after-dispose and slot reuse (ABA).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct NodeKey {
     idx: NodeIdx,
     r#gen: u32,
@@ -66,7 +73,8 @@ impl Default for NodeKey {
 ///
 /// `dep == None` marks a freed slot in `LinkArena`; every live link has
 /// `dep == Some(NodeIdx)`.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 #[repr(C)]
 pub struct Link {
     pub version: u32,
@@ -164,6 +172,7 @@ impl IndexMut<LinkKey> for LinkArena {
     }
 }
 
+#[cfg(feature = "serde")]
 impl Serialize for LinkArena {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -181,7 +190,8 @@ impl Serialize for LinkArena {
 
 /// Hot propagation & topology fields (20 bytes/node — 6x denser than the old
 /// 120-byte monolithic `ReactiveNode`).
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 #[repr(C)]
 pub struct NodeHot {
     pub deps: Option<LinkKey>,
@@ -202,13 +212,14 @@ impl NodeHot {
 }
 
 /// Cold scope-tree and debug-caller fields (untouched during propagation).
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct NodeCold {
     pub parent: Option<NodeIdx>,
     pub child: Option<NodeIdx>,
     pub next: Option<NodeIdx>,
     pub prev: Option<NodeIdx>,
-    #[serde(serialize_with = "serialize_location")]
+    #[cfg_attr(feature = "serde", serde(serialize_with = "serialize_location"))]
     pub caller: Location,
 }
 
@@ -403,6 +414,7 @@ impl NodeStore {
     }
 }
 
+#[cfg(feature = "serde")]
 #[derive(Serialize)]
 struct SerializedNode<'a> {
     inner: &'a NodeInner,
@@ -419,6 +431,7 @@ struct SerializedNode<'a> {
     caller: Location,
 }
 
+#[cfg(feature = "serde")]
 impl Serialize for NodeStore {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

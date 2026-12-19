@@ -34,10 +34,11 @@ assert_eq!(*log.borrow(), vec![2, 20]);
 - **`batch` / `untrack`** — panic-safe RAII batching and untracked reads
 - **`effect` / `scope`** — automatic dependency tracking and hierarchical cleanup; children created inside an effect are disposed and re-created on each run
 - **context** — typed, scope-aware dependency injection (`provide_context` / `use_context`)
-- **`resource`** — `Copy` async values that re-fetch whenever signals read in the fetch closure change; in-flight fetches are aborted on refetch
+- **`resource` / `scoped_future`** — executor-agnostic, scope-bound async tasks and reactive resources that cancel automatically when dependencies change or scopes dispose
 
 ## Guarantees
 
+- **Zero runtime dependencies** by default (optional `serde` feature for graph serialization)
 - **Glitch-free**: diamond dependencies settle before effects run; effects observe consistent values
 - **Misuse panics instead of corrupting memory**: use-after-dispose, signal borrow conflicts, and dependency cycles are detected with explicit panic messages in debug *and* release
 - Debug builds additionally enforce the reactive system's borrow discipline with caller locations; the core test suites are clean under Miri
@@ -45,8 +46,8 @@ assert_eq!(*log.borrow(), vec![2, 20]);
 ## Scopes and disposal
 
 Everything created inside a `scope` (signals, memos, effects, nested scopes) is
-cleaned up on `dispose` — links unlinked, callbacks freed. Handles are `Copy`
-and not lifetime-branded; using one after disposal panics.
+cleaned up on `dispose` — links unlinked, callbacks freed. Handles are `Copy`,
+`!Send + !Sync`, and not lifetime-branded; using one after disposal panics.
 
 ```rust
 let scope = scope(|| {
@@ -56,18 +57,25 @@ let scope = scope(|| {
 scope.dispose();
 ```
 
-## Async
+## Async (executor-agnostic)
 
-`spawn` runs futures on a single-threaded executor that preserves the reactive
-context across `await` points; `join().await` drains all tasks.
+`scoped_future` wraps any `Future` so it preserves `current_scope` across
+`.await` points and cancels automatically when its owning `Scope` is disposed.
+`resource` pairs reactive dependency tracking with your own local spawner
+(`tokio::task::spawn_local`, `wasm_bindgen_futures::spawn_local`, or a custom
+event loop):
 
 ```rust
+use samara_signals::prelude::*;
+
 let user_id = signal(1);
-let r = resource(move || {
-    let id = user_id.get(); // tracked: refetch on change
-    async move { fetch_user(id).await }
-});
-join().await;
+let r = resource(
+    |task| { tokio::task::spawn_local(task); },
+    move || {
+        let id = user_id.get(); // tracked: refetch & cancel previous on change
+        async move { fetch_user(id).await }
+    },
+);
 ```
 
 ## Benchmarks

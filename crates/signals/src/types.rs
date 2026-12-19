@@ -196,6 +196,7 @@ pub enum NodeInner {
     None,
 }
 
+#[cfg(feature = "serde")]
 impl serde::Serialize for NodeInner {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -227,4 +228,6 @@ pub use crate::flags::ReactiveFlags;
 
 pub use crate::types::refcell::RefCell;
 
-pub use crate::types::refcell::{Location, caller, serialize_location};
+pub use crate::types::refcell::{Location, caller};
+#[cfg(feature = "serde")]
+pub use crate::types::refcell::serialize_location;
