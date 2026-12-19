@@ -38,6 +38,12 @@ impl super::ReactiveSystem {
         }
     }
 
+    /// Decrement `batch_depth` without flushing (used when unwinding from a
+    /// panic inside [`crate::batch`] so the thread's batch depth does not leak).
+    pub fn abort_batch(&mut self) {
+        self.batch_depth -= 1;
+    }
+
     /// Count the number of nodes and links
     pub fn count(&self) -> (usize, usize) {
         (self.nodes.len(), self.links.len())

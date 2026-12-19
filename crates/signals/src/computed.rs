@@ -1,5 +1,5 @@
 use crate::{
-    NodeKey,
+    NodeKey, Readable,
     runtime::REACTIVE_SYSTEM,
     types::{Local, Location, NodeInner, caller},
 };
@@ -11,12 +11,18 @@ pub struct Computed<T> {
     _local: Local,
 }
 
+impl<T> std::fmt::Debug for Computed<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Computed").field("node", &self.node).finish()
+    }
+}
+
 impl<T> Clone for Computed<T> {
     fn clone(&self) -> Self {
         Self {
-            node: self.node.clone(),
-            _marker: self._marker.clone(),
-            _local: self._local.clone(),
+            node: self.node,
+            _marker: PhantomData,
+            _local: PhantomData,
         }
     }
 }
@@ -24,16 +30,40 @@ impl<T> Clone for Computed<T> {
 impl<T> Copy for Computed<T> {}
 
 impl<T: 'static> Computed<T> {
-    pub fn new<F>(getter: F, caller: Location) -> Self
+    #[track_caller]
+    pub fn new<F>(getter: F) -> Self
+    where
+        F: Fn(Option<T>) -> T + 'static,
+    {
+        Self::new_at(getter, caller())
+    }
+
+    pub(crate) fn new_at<F>(getter: F, caller: Location) -> Self
     where
         F: Fn(Option<T>) -> T + 'static,
     {
         let node = REACTIVE_SYSTEM.with(|ctx| ctx.computed_new(getter, caller));
         Self {
             node,
-            _marker: std::marker::PhantomData,
+            _marker: PhantomData,
             _local: PhantomData,
         }
+    }
+
+    /// The raw node key identifying this computed.
+    pub fn key(&self) -> NodeKey {
+        self.node
+    }
+
+    /// Whether this computed's node is still alive (not disposed with its
+    /// owning scope).
+    pub fn exists(&self) -> bool {
+        REACTIVE_SYSTEM.with(|ctx| ctx.node_exists(self.node))
+    }
+
+    /// Location where this computed was created (`#[track_caller]`).
+    pub fn created_at(&self) -> Location {
+        REACTIVE_SYSTEM.with(|ctx| ctx.node_caller(self.node))
     }
 
     pub fn track(&self) {
@@ -57,25 +87,84 @@ impl<T: 'static> Computed<T> {
         });
         ComputedRef::new(self.node)
     }
+
+    /// Run `f` with a shared reference to the current value, tracking this
+    /// computed as a dependency of the active subscriber.
+    pub fn with<O>(&self, f: impl FnOnce(&T) -> O) -> O {
+        REACTIVE_SYSTEM.with(|ctx| ctx.computed_with(self.node, true, f))
+    }
+
+    /// Run `f` with a shared reference to the current value without tracking.
+    pub fn with_untracked<O>(&self, f: impl FnOnce(&T) -> O) -> O {
+        REACTIVE_SYSTEM.with(|ctx| ctx.computed_with(self.node, false, f))
+    }
 }
 
 impl<T: 'static + Clone> Computed<T> {
     pub fn get(&self) -> T {
         REACTIVE_SYSTEM.with(|ctx| ctx.computed_get(self.node))
     }
+
+    /// Clone and return the current value without tracking.
+    pub fn get_untracked(&self) -> T {
+        REACTIVE_SYSTEM.with(|ctx| ctx.computed_get_untracked(self.node))
+    }
 }
 
 impl<T: PartialEq + 'static> Computed<T> {
-    pub fn memo<F>(getter: F, caller: Location) -> Self
+    #[track_caller]
+    pub fn memo<F>(getter: F) -> Self
+    where
+        F: Fn() -> T + 'static,
+    {
+        Self::memo_at(getter, caller())
+    }
+
+    pub(crate) fn memo_at<F>(getter: F, caller: Location) -> Self
     where
         F: Fn() -> T + 'static,
     {
         let node = REACTIVE_SYSTEM.with(move |ctx| ctx.computed_memo(getter, caller));
         Self {
             node,
-            _marker: std::marker::PhantomData,
+            _marker: PhantomData,
             _local: PhantomData,
         }
+    }
+}
+
+impl<T: 'static> Readable for Computed<T> {
+    type Value = T;
+
+    #[inline]
+    fn track(&self) {
+        Computed::track(self);
+    }
+
+    #[inline]
+    fn with<O>(&self, f: impl FnOnce(&Self::Value) -> O) -> O {
+        Computed::with(self, f)
+    }
+
+    #[inline]
+    fn with_untracked<O>(&self, f: impl FnOnce(&Self::Value) -> O) -> O {
+        Computed::with_untracked(self, f)
+    }
+
+    #[inline]
+    fn get(&self) -> Self::Value
+    where
+        Self::Value: Clone,
+    {
+        Computed::get(self)
+    }
+
+    #[inline]
+    fn get_untracked(&self) -> Self::Value
+    where
+        Self::Value: Clone,
+    {
+        Computed::get_untracked(self)
     }
 }
 
@@ -85,7 +174,7 @@ where
     T: PartialEq + 'static,
     F: Fn() -> T + 'static,
 {
-    Computed::memo(getter, caller())
+    Computed::memo_at(getter, caller())
 }
 
 #[track_caller]
@@ -94,7 +183,7 @@ where
     T: 'static,
     F: Fn(Option<T>) -> T + 'static,
 {
-    Computed::new(getter, caller())
+    Computed::new_at(getter, caller())
 }
 
 pub struct ComputedRef<'a, T> {

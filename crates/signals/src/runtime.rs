@@ -133,6 +133,24 @@ impl ReactiveRuntime {
     }
 
     #[inline]
+    pub fn computed_get_untracked<T>(&self, node: NodeKey) -> T
+    where
+        T: Clone + 'static,
+    {
+        ReactiveSystem::computed_get_untracked(&self.inner, node)
+    }
+
+    #[inline]
+    pub fn computed_with<T: 'static, O>(
+        &self,
+        node: NodeKey,
+        tracked: bool,
+        f: impl FnOnce(&T) -> O,
+    ) -> O {
+        ReactiveSystem::computed_with(&self.inner, node, tracked, f)
+    }
+
+    #[inline]
     pub fn signal_new<T: 'static>(&self, initial: T, caller: Location) -> NodeKey {
         self.inner.borrow_mut().signal_new(initial, caller)
     }
@@ -204,31 +222,61 @@ impl ReactiveRuntime {
         ReactiveSystem::signal_set(&self.inner, node, value);
     }
 
-    /// Run f on a shared reference to the value, without tracking.
+    /// Run `f` on a shared reference to the value, optionally tracking it as a
+    /// dependency.
     ///
     /// The value is swapped out for a ZST placeholder so `f` runs with no
-    /// system borrow held and may re-enter the reactive system freely.
+    /// system borrow held and may re-enter the reactive system freely. A drop
+    /// guard restores the value and releases the borrow even if `f` panics.
     #[inline]
-    pub fn signal_with<T: 'static, O>(&self, node: NodeKey, f: impl FnOnce(&T) -> O) -> O {
+    pub fn signal_with<T: 'static, O>(
+        &self,
+        node: NodeKey,
+        tracked: bool,
+        f: impl FnOnce(&T) -> O,
+    ) -> O {
         let taken = {
             let mut sys = self.inner.borrow_mut();
             let signal = sys.signal(node);
             signal.borrow_read_check();
-            std::mem::replace(&mut signal.value, Box::new(()))
+            let val = std::mem::replace(&mut signal.value, Box::new(()));
+            if tracked {
+                sys.signal_track(node);
+            }
+            val
         };
 
-        let result = f(taken.downcast_ref::<T>().expect("Signal type mismatch"));
-
-        {
-            let mut sys = self.inner.borrow_mut();
-            if sys.nodes.contains_key(node) {
-                let signal = sys.signal(node);
-                signal.value = taken;
-                signal.release_read();
-            }
-            // else: scope disposed inside f; `taken` frees the value on drop.
+        struct RestoreGuard<'a> {
+            runtime: &'a ReactiveRuntime,
+            node: NodeKey,
+            taken: Option<Box<dyn std::any::Any>>,
         }
-        result
+        impl Drop for RestoreGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(taken) = self.taken.take() {
+                    let mut sys = self.runtime.inner.borrow_mut();
+                    if sys.nodes.contains_key(self.node) {
+                        let signal = sys.signal(self.node);
+                        signal.value = taken;
+                        signal.release_read();
+                    }
+                    // else: scope disposed inside f; `taken` frees the value on drop.
+                }
+            }
+        }
+
+        let guard = RestoreGuard {
+            runtime: self,
+            node,
+            taken: Some(taken),
+        };
+        let value_ref = guard
+            .taken
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<T>()
+            .expect("Signal type mismatch");
+        f(value_ref)
     }
 
     #[inline]
@@ -264,6 +312,11 @@ impl ReactiveRuntime {
     #[inline]
     pub fn end_batch(&self) {
         ReactiveSystem::end_batch(&self.inner);
+    }
+
+    #[inline]
+    pub fn abort_batch(&self) {
+        self.inner.borrow_mut().abort_batch();
     }
 
     #[inline]

@@ -29,6 +29,23 @@ pub struct Resource<T> {
     pub loading: Signal<bool>,
 }
 
+impl<T> Clone for Resource<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Resource<T> {}
+
+impl<T> std::fmt::Debug for Resource<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resource")
+            .field("value", &self.value)
+            .field("loading", &self.loading)
+            .finish()
+    }
+}
+
 /// A reactive async value: re-fetches whenever signals read inside `func`
 /// change, exposing the latest result and a loading flag.
 ///

@@ -1,13 +1,13 @@
 # samara-signals
 
 A high-performance reactive signal library for Rust, porting the
-[alien-signals](https://github.com/evanryu/alien-signals) propagation algorithm:
+[alien-signals](https://github.com/stackblitz/alien-signals) propagation algorithm:
 link/version-based dependency tracking, glitch-free updates, and equality
 short-circuiting for derived values — with no garbage collector and no
 per-node reference counting.
 
 ```rust
-use samara_signals::*;
+use samara_signals::prelude::*;
 
 let src = signal(1);
 
@@ -28,11 +28,13 @@ assert_eq!(*log.borrow(), vec![2, 20]);
 
 ## What's inside
 
-- **`signal`** — reactive state with guards (`read`/`write`/`peek`), `with`/`update` callbacks
-- **`computed` / `memo`** — lazily evaluated derived values; `memo` only propagates when the value actually changes (`PartialEq`)
+- **`signal`** — reactive state with guards (`read`/`write`/`peek`), `with`/`with_untracked`/`update` callbacks, and `Readable` trait
+- **`computed` / `memo`** — lazily evaluated derived values with `get`/`get_untracked`/`with`/`with_untracked`; `memo` only propagates when the value actually changes (`PartialEq`)
+- **`Readable`** — common read-only trait implemented by both `Signal<T>` and `Computed<T>` for generic functions/components
+- **`batch` / `untrack`** — panic-safe RAII batching and untracked reads
 - **`effect` / `scope`** — automatic dependency tracking and hierarchical cleanup; children created inside an effect are disposed and re-created on each run
 - **context** — typed, scope-aware dependency injection (`provide_context` / `use_context`)
-- **`resource`** — async values that re-fetch whenever signals read in the fetch closure change; in-flight fetches are aborted on refetch
+- **`resource`** — `Copy` async values that re-fetch whenever signals read in the fetch closure change; in-flight fetches are aborted on refetch
 
 ## Guarantees
 
@@ -71,7 +73,7 @@ join().await;
 ## Benchmarks
 
 `cargo bench --bench propagate` measures wide/deep memo graphs (1×1 up to
-1000×1000 nodes). Steady state is ~25ns per memo update — flat from
+1000×1000 nodes). Steady state is ~20ns per memo update — flat from
 cache-resident to DRAM-resident graph sizes.
 
 ## License

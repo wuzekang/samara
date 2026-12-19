@@ -1,3 +1,4 @@
+use crate::Readable;
 use crate::runtime::REACTIVE_SYSTEM;
 use crate::types::{Local, Location, NodeKey, caller};
 use std::fmt::Debug;
@@ -12,11 +13,7 @@ pub struct Signal<T> {
 
 impl<T> Debug for Signal<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Signal")
-            .field("node", &self.node)
-            .field("_marker", &self._marker)
-            .field("_local", &self._local)
-            .finish()
+        f.debug_struct("Signal").field("node", &self.node).finish()
     }
 }
 
@@ -49,7 +46,12 @@ impl<T: 'static + Clone> Signal<T> {
 }
 
 impl<T: 'static> Signal<T> {
-    pub fn new(initial: T, caller: Location) -> Self {
+    #[track_caller]
+    pub fn new(initial: T) -> Self {
+        Self::new_at(initial, caller())
+    }
+
+    pub(crate) fn new_at(initial: T, caller: Location) -> Self {
         let node = REACTIVE_SYSTEM.with(move |ctx| ctx.signal_new(initial, caller));
         Self {
             node,
@@ -113,14 +115,56 @@ impl<T: 'static> Signal<T> {
         SignalWriteGuard::new(self.node)
     }
 
+    /// Run `f` with a shared reference to the current value, tracking this
+    /// signal as a dependency of the active subscriber.
     pub fn with<O>(&self, f: impl FnOnce(&T) -> O) -> O {
-        REACTIVE_SYSTEM.with(|ctx| ctx.signal_with(self.node, f))
+        REACTIVE_SYSTEM.with(|ctx| ctx.signal_with(self.node, true, f))
+    }
+
+    /// Run `f` with a shared reference to the current value without tracking.
+    pub fn with_untracked<O>(&self, f: impl FnOnce(&T) -> O) -> O {
+        REACTIVE_SYSTEM.with(|ctx| ctx.signal_with(self.node, false, f))
     }
 
     pub fn update(&self, f: impl FnOnce(&mut T)) {
         REACTIVE_SYSTEM.with(|ctx| {
             ctx.signal_update(self.node, f);
         });
+    }
+}
+
+impl<T: 'static> Readable for Signal<T> {
+    type Value = T;
+
+    #[inline]
+    fn track(&self) {
+        Signal::track(self);
+    }
+
+    #[inline]
+    fn with<O>(&self, f: impl FnOnce(&Self::Value) -> O) -> O {
+        Signal::with(self, f)
+    }
+
+    #[inline]
+    fn with_untracked<O>(&self, f: impl FnOnce(&Self::Value) -> O) -> O {
+        Signal::with_untracked(self, f)
+    }
+
+    #[inline]
+    fn get(&self) -> Self::Value
+    where
+        Self::Value: Clone,
+    {
+        Signal::get(self)
+    }
+
+    #[inline]
+    fn get_untracked(&self) -> Self::Value
+    where
+        Self::Value: Clone,
+    {
+        Signal::get_untracked(self)
     }
 }
 
@@ -240,5 +284,5 @@ impl<T: 'static> Deref for SignalReadGuard<'_, T> {
 
 #[track_caller]
 pub fn signal<T: 'static>(initial: T) -> Signal<T> {
-    Signal::new(initial, caller())
+    Signal::new_at(initial, caller())
 }

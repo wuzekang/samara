@@ -53,7 +53,12 @@ impl Scope {
         self.node
     }
 
-    pub fn run<F: FnOnce() + 'static>(f: F, caller: Location) -> Self {
+    #[track_caller]
+    pub fn run<F: FnOnce() + 'static>(f: F) -> Self {
+        Self::run_at(f, caller())
+    }
+
+    pub(crate) fn run_at<F: FnOnce() + 'static>(f: F, caller: Location) -> Self {
         let scope = REACTIVE_SYSTEM.with(move |ctx| ctx.new_scope(f, caller));
         Self {
             node: scope,
@@ -102,7 +107,7 @@ pub fn root_scope() -> Scope {
 /// ```
 #[track_caller]
 pub fn scope<F: FnOnce() + 'static>(f: F) -> Scope {
-    Scope::run(f, caller())
+    Scope::run_at(f, caller())
 }
 
 /// Creates a closure that executes a function within a new child scope.

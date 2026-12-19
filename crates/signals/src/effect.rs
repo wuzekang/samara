@@ -15,7 +15,12 @@ impl std::fmt::Debug for Effect {
 }
 
 impl Effect {
-    pub fn new<F: FnMut() + 'static>(effect: F, caller: Location) -> Self {
+    #[track_caller]
+    pub fn new<F: FnMut() + 'static>(effect: F) -> Self {
+        Self::new_at(effect, caller())
+    }
+
+    pub(crate) fn new_at<F: FnMut() + 'static>(effect: F, caller: Location) -> Self {
         let node = REACTIVE_SYSTEM.with(move |ctx| ctx.new_effect(effect, caller));
         Self {
             node,
@@ -26,7 +31,12 @@ impl Effect {
     /// Like [`new`], but the effect re-runs until the graph settles when its
     /// body writes a signal it depends on (cascade to fixpoint) instead of
     /// deferring the invalidation.
-    pub fn new_cascade<F: FnMut() + 'static>(effect: F, caller: Location) -> Self {
+    #[track_caller]
+    pub fn new_cascade<F: FnMut() + 'static>(effect: F) -> Self {
+        Self::new_cascade_at(effect, caller())
+    }
+
+    pub(crate) fn new_cascade_at<F: FnMut() + 'static>(effect: F, caller: Location) -> Self {
         let node = REACTIVE_SYSTEM.with(move |ctx| ctx.new_effect_cascade(effect, caller));
         Self {
             node,
@@ -42,14 +52,14 @@ impl Effect {
 
 #[track_caller]
 pub fn effect<F: FnMut() + 'static>(effect: F) -> Effect {
-    Effect::new(effect, caller())
+    Effect::new_at(effect, caller())
 }
 
 /// Create an effect whose self-writes cascade: when its body writes a
 /// signal it depends on, it re-runs until the graph settles.
 #[track_caller]
 pub fn effect_recursive<F: FnMut() + 'static>(effect: F) -> Effect {
-    Effect::new_cascade(effect, caller())
+    Effect::new_cascade_at(effect, caller())
 }
 
 #[track_caller]
@@ -86,10 +96,14 @@ pub fn untrack<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
 {
-    let prev_sub = REACTIVE_SYSTEM.with(|ctx| ctx.set_active_sub(None));
-    let result = f();
-    REACTIVE_SYSTEM.with(|ctx| ctx.restore_acative_sub(prev_sub));
-    result
+    struct UntrackGuard(Option<NodeKey>);
+    impl Drop for UntrackGuard {
+        fn drop(&mut self) {
+            REACTIVE_SYSTEM.with(|ctx| ctx.restore_acative_sub(self.0));
+        }
+    }
+    let _guard = UntrackGuard(REACTIVE_SYSTEM.with(|ctx| ctx.set_active_sub(None)));
+    f()
 }
 
 /// Returns the effect that is currently tracking signal reads, if any.
@@ -199,6 +213,55 @@ pub fn on_cleanup<F: FnOnce() + 'static>(f: F) {
     REACTIVE_SYSTEM.with(|ctx| {
         ctx.on_cleanup(f);
     });
+}
+
+/// Runs `f` inside a batch: all signal writes within `f` defer effect
+/// execution until `f` returns, coalescing redundant updates into a single
+/// flush.
+///
+/// Batches may be nested; effects flush when the outermost batch finishes.
+/// If `f` panics or returns early, the batch depth is always restored cleanly.
+///
+/// # Example
+///
+/// ```rust
+/// use samara_signals::prelude::*;
+/// use std::cell::Cell;
+/// use std::rc::Rc;
+///
+/// let a = signal(1);
+/// let b = signal(2);
+/// let runs = Rc::new(Cell::new(0));
+/// let runs2 = runs.clone();
+///
+/// let _e = effect(move || {
+///     let _ = a.get() + b.get();
+///     runs2.set(runs2.get() + 1);
+/// });
+/// assert_eq!(runs.get(), 1);
+///
+/// let sum = batch(|| {
+///     a.set(10);
+///     b.set(20);
+///     a.get_untracked() + b.get_untracked()
+/// });
+/// assert_eq!(sum, 30);
+/// assert_eq!(runs.get(), 2); // flushed once for both writes
+/// ```
+pub fn batch<R>(f: impl FnOnce() -> R) -> R {
+    struct BatchGuard;
+    impl Drop for BatchGuard {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                REACTIVE_SYSTEM.with(|ctx| ctx.abort_batch());
+            } else {
+                end_batch();
+            }
+        }
+    }
+    start_batch();
+    let _guard = BatchGuard;
+    f()
 }
 
 pub fn start_batch() {

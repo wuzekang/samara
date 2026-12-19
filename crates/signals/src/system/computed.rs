@@ -156,4 +156,100 @@ impl super::ReactiveSystem {
         sys.link_active_sub(idx);
         value
     }
+
+    /// Get a computed value (cloned, without tracking)
+    #[inline]
+    pub fn computed_get_untracked<T>(this: &ReactiveSystemRef<Self>, node: NodeKey) -> T
+    where
+        T: Clone + 'static,
+    {
+        {
+            let sys = this.borrow();
+            let idx = sys
+                .nodes
+                .resolve(node)
+                .expect("Computed accessed after cleanup");
+            let flags = sys.nodes.hot(idx).flags;
+            if !flags.intersects(ReactiveFlags::DIRTY | ReactiveFlags::PENDING) && !flags.is_empty()
+            {
+                return match sys.nodes.inner(idx) {
+                    NodeInner::Computed(inner) => {
+                        let (ptr, ty) = inner.value_ptr();
+                        assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
+                        unsafe { (*(ptr as *const T)).clone() }
+                    }
+                    _ => panic!("Node is not a Computed"),
+                };
+            }
+        }
+
+        Self::computed_ensure_fresh(this, node);
+
+        let sys = this.borrow();
+        let idx = sys
+            .nodes
+            .resolve(node)
+            .expect("Computed accessed after cleanup");
+        match sys.nodes.inner(idx) {
+            NodeInner::Computed(inner) => {
+                let (ptr, ty) = inner.value_ptr();
+                assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
+                unsafe { (*(ptr as *const T)).clone() }
+            }
+            _ => panic!("Node is not a Computed"),
+        }
+    }
+
+    /// Run `f` on a shared reference to the computed's cached value, swapping
+    /// out its inner box so `f` runs with no system borrow held (re-entrant and
+    /// panic-safe).
+    #[inline]
+    pub fn computed_with<T: 'static, O>(
+        this: &ReactiveSystemRef<Self>,
+        node: NodeKey,
+        tracked: bool,
+        f: impl FnOnce(&T) -> O,
+    ) -> O {
+        Self::computed_ensure_fresh(this, node);
+
+        let taken = {
+            let mut sys = this.borrow_mut();
+            let idx = sys
+                .nodes
+                .resolve(node)
+                .expect("Computed accessed after cleanup");
+            if tracked {
+                sys.link_active_sub(idx);
+            }
+            sys.nodes
+                .take_computed(idx)
+                .expect("Node is not a Computed")
+        };
+
+        struct RestoreGuard<'a> {
+            this: &'a ReactiveSystemRef<super::ReactiveSystem>,
+            node: NodeKey,
+            taken: Option<Box<dyn ComputedOps>>,
+        }
+        impl Drop for RestoreGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(taken) = self.taken.take() {
+                    let mut sys = self.this.borrow_mut();
+                    if let Some(idx) = sys.nodes.resolve(self.node) {
+                        *sys.nodes.inner_mut(idx) = NodeInner::Computed(taken);
+                    }
+                    // else: disposed inside f; `taken` frees on drop.
+                }
+            }
+        }
+
+        let guard = RestoreGuard {
+            this,
+            node,
+            taken: Some(taken),
+        };
+        let (ptr, ty) = guard.taken.as_ref().unwrap().value_ptr();
+        assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
+        f(unsafe { &*(ptr as *const T) })
+    }
 }
