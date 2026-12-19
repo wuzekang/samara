@@ -1,7 +1,11 @@
-use serde::{Serializer, ser::SerializeStruct};
+use serde::Serializer;
 #[cfg(debug_assertions)]
-use std::cell::RefCell as StdRefCell;
-use std::cell::{Cell, UnsafeCell};
+use serde::ser::SerializeStruct;
+#[cfg(debug_assertions)]
+use std::cell::{Cell, RefCell as StdRefCell};
+use std::cell::UnsafeCell;
+#[cfg(not(debug_assertions))]
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
 /// A clone of the standard library's `RefCell` type.
@@ -50,13 +54,16 @@ where
 // Values [1, MAX-1] represent the number of `Ref` active
 // (will not outgrow its range since `usize` is the size of the address space)
 struct BorrowFlag {
+    #[cfg(debug_assertions)]
     flag: Cell<usize>,
 
     #[cfg(debug_assertions)]
     locations: StdRefCell<Vec<Location>>,
 }
 
+#[cfg(debug_assertions)]
 const UNUSED: usize = 0;
+#[cfg(debug_assertions)]
 const WRITING: usize = !0;
 
 impl<T> RefCell<T> {
@@ -140,16 +147,8 @@ impl<T: ?Sized> RefCell<T> {
 impl BorrowFlag {
     #[inline]
     fn new() -> BorrowFlag {
-        BorrowFlag {
-            flag: Cell::new(UNUSED),
-        }
+        BorrowFlag {}
     }
-
-    #[inline]
-    fn push(&self, _caller: Location) {}
-
-    #[inline]
-    fn pop(&self) {}
 }
 
 #[cfg(debug_assertions)]
@@ -196,14 +195,17 @@ impl<T: ?Sized + PartialEq> PartialEq for RefCell<T> {
 impl<T: ?Sized + Eq> Eq for RefCell<T> {}
 
 struct BorrowRef<'b> {
+    #[cfg(debug_assertions)]
     borrow: &'b BorrowFlag,
+    #[cfg(not(debug_assertions))]
+    _marker: PhantomData<&'b BorrowFlag>,
 }
 
 impl<'b> BorrowRef<'b> {
     #[cfg_attr(debug_assertions, inline(never))]
     #[cfg_attr(not(debug_assertions), inline)]
     #[track_caller]
-    fn new(borrow: &'b BorrowFlag) -> Option<BorrowRef<'b>> {
+    fn new(_borrow: &'b BorrowFlag) -> Option<BorrowRef<'b>> {
         // Borrow checking is debug-only by design: the reactive system pays
         // one guard pair per reentrancy boundary (getter/effect/update
         // callbacks), which measured ~25% on the propagation benchmark.
@@ -211,14 +213,18 @@ impl<'b> BorrowRef<'b> {
         // the test suite, and Miri enforce.
         #[cfg(debug_assertions)]
         {
-            let flag = borrow.flag.get();
+            let flag = _borrow.flag.get();
             if flag == WRITING {
                 return None;
             }
-            borrow.flag.set(flag + 1);
-            borrow.push(caller());
+            _borrow.flag.set(flag + 1);
+            _borrow.push(caller());
+            return Some(BorrowRef { borrow: _borrow });
         }
-        Some(BorrowRef { borrow: borrow })
+        #[cfg(not(debug_assertions))]
+        Some(BorrowRef {
+            _marker: PhantomData,
+        })
     }
 }
 
@@ -255,24 +261,31 @@ impl<'b, T: ?Sized> Deref for Ref<'b, T> {
 }
 
 struct BorrowRefMut<'b> {
+    #[cfg(debug_assertions)]
     borrow: &'b BorrowFlag,
+    #[cfg(not(debug_assertions))]
+    _marker: PhantomData<&'b BorrowFlag>,
 }
 
 impl<'b> BorrowRefMut<'b> {
     #[cfg_attr(debug_assertions, inline(never))]
     #[cfg_attr(not(debug_assertions), inline)]
     #[track_caller]
-    fn new(borrow: &'b BorrowFlag) -> Option<BorrowRefMut<'b>> {
+    fn new(_borrow: &'b BorrowFlag) -> Option<BorrowRefMut<'b>> {
         // See BorrowRef::new: checking is debug-only.
         #[cfg(debug_assertions)]
         {
-            if borrow.flag.get() != UNUSED {
+            if _borrow.flag.get() != UNUSED {
                 return None;
             }
-            borrow.flag.set(WRITING);
-            borrow.push(caller());
+            _borrow.flag.set(WRITING);
+            _borrow.push(caller());
+            return Some(BorrowRefMut { borrow: _borrow });
         }
-        Some(BorrowRefMut { borrow: borrow })
+        #[cfg(not(debug_assertions))]
+        Some(BorrowRefMut {
+            _marker: PhantomData,
+        })
     }
 }
 
