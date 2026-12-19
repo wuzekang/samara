@@ -46,13 +46,21 @@ impl super::ReactiveSystem {
     }
 
     /// Update a computed node and return whether it changed
+    #[inline]
     pub fn update_computed(this: &ReactiveSystemRef<Self>, node: NodeKey) -> bool {
-        this.borrow_mut().nodes[node].deps_tail = None;
-        let dirty = Self::update_computed_inner(this, node);
-        dirty
+        Self::update_computed_with_reset(this, node, true)
     }
 
+    #[inline]
     pub fn update_computed_inner(this: &ReactiveSystemRef<Self>, node: NodeKey) -> bool {
+        Self::update_computed_with_reset(this, node, false)
+    }
+
+    fn update_computed_with_reset(
+        this: &ReactiveSystemRef<Self>,
+        node: NodeKey,
+        reset_tail: bool,
+    ) -> bool {
         let (prev_sub, mut taken) = {
             let mut sys = this.borrow_mut();
             sys.cycle += 1;
@@ -63,6 +71,9 @@ impl super::ReactiveSystem {
                 // already in flight (its getter is on the stack): a cycle.
                 if n.flags.contains(ReactiveFlags::RECURSED_CHECK) {
                     panic!("Computed re-entered recursively");
+                }
+                if reset_tail {
+                    n.deps_tail = None;
                 }
                 n.flags = ReactiveFlags::MUTABLE | ReactiveFlags::RECURSED_CHECK;
                 // Swap the getter storage out so the call below runs with no
@@ -83,15 +94,33 @@ impl super::ReactiveSystem {
         {
             let mut sys = this.borrow_mut();
             sys.active_sub.set(prev_sub);
-            if let Some(n) = sys.nodes.get_mut(node) {
+            let purge_start = if let Some(n) = sys.nodes.get_mut(node) {
                 if let Some(inner) = taken {
                     n.inner = NodeInner::Computed(inner);
                 }
                 n.flags.remove(ReactiveFlags::RECURSED_CHECK);
+                let deps = n.deps;
+                let deps_tail = n.deps_tail;
+                if let Some(tail) = deps_tail {
+                    sys.links[tail].next_dep
+                } else {
+                    deps
+                }
+            } else {
+                // The getter disposed this node's scope; `taken` still
+                // owns the getter and frees it when dropped at block end.
+                None
+            };
+            if let Some(mut dep_key) = purge_start {
+                loop {
+                    let next = sys.links[dep_key].next_dep;
+                    sys.unlink(dep_key);
+                    match next {
+                        Some(n) => dep_key = n,
+                        None => break,
+                    }
+                }
             }
-            // else: the getter disposed this node's scope; `taken` still
-            // owns the getter and frees it when dropped at block end.
-            sys.purge_deps(node, false);
         }
 
         dirty

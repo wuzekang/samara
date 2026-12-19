@@ -56,9 +56,10 @@ pub(crate) type Local = std::marker::PhantomData<*const ()>;
 /// Trait for type-erased derived node operations
 pub trait ComputedOps {
     fn update(&mut self) -> bool;
-    /// The current value as `&dyn Any`; panics on a never-evaluated node.
+    /// Returns raw pointer to the cached value and its `TypeId` in a single
+    /// vtable call; panics on a never-evaluated node.
     /// Entry points must run `computed_ensure_fresh` first.
-    fn value_any(&self) -> &dyn Any;
+    fn value_ptr(&self) -> (*const (), std::any::TypeId);
 }
 
 /// Computed node without equality check (always dirty after update)
@@ -84,8 +85,11 @@ impl<T: 'static, F: Fn(Option<T>) -> T + 'static> ComputedOps for ComputedNodeIn
     }
 
     #[inline]
-    fn value_any(&self) -> &dyn Any {
-        self.value.as_ref().unwrap()
+    fn value_ptr(&self) -> (*const (), std::any::TypeId) {
+        (
+            self.value.as_ref().unwrap() as *const T as *const (),
+            std::any::TypeId::of::<T>(),
+        )
     }
 }
 
@@ -119,8 +123,11 @@ impl<T: PartialEq + 'static, F: Fn() -> T + 'static> ComputedOps for MemoNodeInn
     }
 
     #[inline]
-    fn value_any(&self) -> &dyn Any {
-        self.value()
+    fn value_ptr(&self) -> (*const (), std::any::TypeId) {
+        (
+            self.value() as *const T as *const (),
+            std::any::TypeId::of::<T>(),
+        )
     }
 }
 

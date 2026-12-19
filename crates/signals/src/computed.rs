@@ -126,11 +126,9 @@ impl<T: 'static> Deref for ComputedRef<'_, T> {
                 .expect("Computed accessed after cleanup")
                 .inner
             {
-                inner
-                    .value_any()
-                    .downcast_ref::<T>()
-                    .map(|v| v as *const T)
-                    .expect("Computed type mismatch")
+                let (ptr, ty) = inner.value_ptr();
+                assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
+                ptr as *const T
             } else {
                 panic!("Node is not a Computed");
             }

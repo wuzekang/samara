@@ -99,17 +99,41 @@ impl super::ReactiveSystem {
     }
 
     /// Get a computed value (cloned, with tracking)
+    #[inline]
     pub fn computed_get<T>(this: &ReactiveSystemRef<Self>, node: NodeKey) -> T
     where
         T: Clone + 'static,
     {
+        // Fast path: when the computed is already clean (neither dirty, pending,
+        // nor uninitialized), validate, read, and link in a single lookup + borrow.
+        {
+            let mut sys = this.borrow_mut();
+            let n = sys
+                .nodes
+                .get(node)
+                .expect("Computed accessed after cleanup");
+            let flags = n.flags;
+            if !flags.intersects(ReactiveFlags::DIRTY | ReactiveFlags::PENDING) && !flags.is_empty()
+            {
+                let value = match &n.inner {
+                    NodeInner::Computed(inner) => {
+                        let (ptr, ty) = inner.value_ptr();
+                        assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
+                        unsafe { (*(ptr as *const T)).clone() }
+                    }
+                    _ => panic!("Node is not a Computed"),
+                };
+                sys.link_active_sub(node);
+                return value;
+            }
+        }
+
         Self::computed_ensure_fresh(this, node);
 
-        // Value read + subscriber link under ONE system borrow (the old
-        // path took two via computed_track). The link runs after the read:
-        // no user code sits between, and the liveness expect gates it —
-        // linking a node whose scope was disposed inside ensure_fresh's
-        // getters would write into a removed slot.
+        // Value read + subscriber link under ONE system borrow. The link runs
+        // after the read: no user code sits between, and the liveness expect
+        // gates it — linking a node whose scope was disposed inside
+        // ensure_fresh's getters would write into a removed slot.
         let mut sys = this.borrow_mut();
         let value = {
             let n = sys
@@ -117,11 +141,11 @@ impl super::ReactiveSystem {
                 .get(node)
                 .expect("Computed accessed after cleanup");
             match &n.inner {
-                NodeInner::Computed(inner) => inner
-                    .value_any()
-                    .downcast_ref::<T>()
-                    .expect("Computed type mismatch")
-                    .clone(),
+                NodeInner::Computed(inner) => {
+                    let (ptr, ty) = inner.value_ptr();
+                    assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
+                    unsafe { (*(ptr as *const T)).clone() }
+                }
                 _ => panic!("Node is not a Computed"),
             }
         };
