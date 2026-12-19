@@ -28,7 +28,7 @@ impl Effect {
         }
     }
 
-    /// Like [`new`], but the effect re-runs until the graph settles when its
+    /// Like [`Effect::new`], but the effect re-runs until the graph settles when its
     /// body writes a signal it depends on (cascade to fixpoint) instead of
     /// deferring the invalidation.
     #[track_caller]

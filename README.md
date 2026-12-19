@@ -1,10 +1,19 @@
 # samara-signals
 
+[![Crates.io](https://img.shields.io/crates/v/samara-signals.svg)](https://crates.io/crates/samara-signals)
+[![docs.rs](https://docs.rs/samara-signals/badge.svg)](https://docs.rs/samara-signals)
+[![CI](https://github.com/wuzekang/samara/actions/workflows/ci.yml/badge.svg)](https://github.com/wuzekang/samara/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/wuzekang/samara/blob/main/LICENSE)
+
 A high-performance reactive signal library for Rust, porting the
 [alien-signals](https://github.com/stackblitz/alien-signals) propagation algorithm:
 link/version-based dependency tracking, glitch-free updates, and equality
 short-circuiting for derived values — with no garbage collector and no
 per-node reference counting.
+
+```sh
+cargo add samara-signals
+```
 
 ```rust
 use samara_signals::prelude::*;
@@ -43,6 +52,32 @@ assert_eq!(*log.borrow(), vec![2, 20]);
 - **Misuse panics instead of corrupting memory**: use-after-dispose, signal borrow conflicts, and dependency cycles are detected with explicit panic messages in debug *and* release
 - Debug builds additionally enforce the reactive system's borrow discipline with caller locations; the core test suites are clean under Miri
 
+## Zero-clone reads, batching, and `Readable`
+
+For non-`Copy` types (`String`, `Vec`, structs), use `with` / `update` to borrow
+or mutate in place without cloning, `batch` to coalesce multiple writes into one
+propagation pass, and `impl Readable<Value = T>` to accept either a `Signal<T>`
+or a `Computed<T>`:
+
+```rust
+use samara_signals::prelude::*;
+
+fn len_of(src: impl Readable<Value = Vec<String>>) -> usize {
+    src.with(|v| v.len()) // tracked borrow, no clone
+}
+
+let items = signal(vec!["a".to_string()]);
+let upper = memo(move || items.with(|v| v.iter().map(|s| s.to_uppercase()).collect::<Vec<_>>()));
+
+batch(|| {
+    items.update(|v| v.push("b".into()));
+    items.update(|v| v.push("c".into()));
+});
+
+assert_eq!(len_of(items), 3);
+assert_eq!(len_of(upper), 3);
+```
+
 ## Scopes and disposal
 
 Everything created inside a `scope` (signals, memos, effects, nested scopes) is
@@ -50,6 +85,8 @@ cleaned up on `dispose` — links unlinked, callbacks freed. Handles are `Copy`,
 `!Send + !Sync`, and not lifetime-branded; using one after disposal panics.
 
 ```rust
+use samara_signals::prelude::*;
+
 let scope = scope(|| {
     let s = signal(1);
     let _m = memo(move || s.get() + 1);
@@ -65,23 +102,28 @@ scope.dispose();
 (`tokio::task::spawn_local`, `wasm_bindgen_futures::spawn_local`, or a custom
 event loop):
 
-```rust
+```rust,no_run
 use samara_signals::prelude::*;
 
 let user_id = signal(1);
-let r = resource(
+let user = resource(
     |task| { tokio::task::spawn_local(task); },
     move || {
         let id = user_id.get(); // tracked: refetch & cancel previous on change
-        async move { fetch_user(id).await }
+        async move { format!("user #{id}") }
     },
 );
+
+// `user.loading` and `user.value` are ordinary reactive signals;
+// `user.value` keeps the previous result while refetching (stale-while-revalidate).
+let _is_loading: bool = user.loading.get();
+let _current: Option<String> = user.value.get();
 ```
 
 To avoid passing the spawner repeatedly, wrap `resource` once for your runtime:
 
 ```rust
-pub fn my_resource<F, Fut, T>(f: F) -> Resource<T>
+pub fn my_resource<F, Fut, T>(f: F) -> samara_signals::Resource<T>
 where
     F: Fn() -> Fut + 'static,
     Fut: std::future::Future<Output = T> + 'static,
