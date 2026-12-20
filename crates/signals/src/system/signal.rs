@@ -77,7 +77,7 @@ impl super::ReactiveSystem {
         if hot.flags.contains(ReactiveFlags::DIRTY) {
             self.update_signal(idx);
             if let Some(subs) = hot.subs {
-                self.propagate(subs, false);
+                self.shallow_propagate(subs);
             }
         }
         let mut sub = self.active_sub.get();
