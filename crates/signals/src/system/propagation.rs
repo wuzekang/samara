@@ -11,6 +11,14 @@ impl super::ReactiveSystem {
         let mut first_inserted_index = insert_index;
 
         loop {
+            // Clear WATCHING while queued so duplicate notifications within the
+            // same batch/flush cannot push the same effect a second time
+            // (matches upstream `alien-signals`). `run()` and `flush()`'s unwind
+            // guard restore WATCHING.
+            self.nodes
+                .hot_mut(effect)
+                .flags
+                .remove(ReactiveFlags::WATCHING);
             let effect_key = self.nodes.key_of(effect);
             if insert_index >= self.queued.len() {
                 self.queued.push(effect_key);
@@ -42,7 +50,8 @@ impl super::ReactiveSystem {
     pub fn unwatched(&mut self, node: NodeIdx) {
         let hot = *self.nodes.hot(node);
         if !(hot.flags.contains(ReactiveFlags::MUTABLE)) {
-            self.purge_scope(node);
+            let mut bag = crate::system::DropBag::default();
+            self.purge_scope(node, &mut bag);
         } else if hot.deps_tail.is_some() {
             let hot_mut = self.nodes.hot_mut(node);
             hot_mut.deps_tail = None;
@@ -78,7 +87,7 @@ impl super::ReactiveSystem {
                 flags = ReactiveFlags::NONE;
             } else if !(flags.contains(ReactiveFlags::RECURSED_CHECK)) {
                 sub.flags = (flags & (!ReactiveFlags::RECURSED)) | ReactiveFlags::PENDING;
-            } else if !(flags.contains(ReactiveFlags::DIRTY | ReactiveFlags::PENDING))
+            } else if !(flags.intersects(ReactiveFlags::DIRTY | ReactiveFlags::PENDING))
                 && self.is_valid_link(link, sub_idx)
             {
                 self.nodes.hot_mut(sub_idx).flags =
@@ -125,18 +134,54 @@ impl super::ReactiveSystem {
 
     /// Check if a node is dirty and needs updating
     pub fn check_dirty(this: &ReactiveSystemRef<Self>, mut link: LinkKey, mut sub: NodeIdx) -> bool {
-        let mut check_depth = 0;
+        // Take the reusable check_stack out of `ReactiveSystem` so re-entrant
+        // `check_dirty` or `propagate` inside user getters can never clobber
+        // our traversal frames, while keeping zero heap allocations on the
+        // non-reentrant hot path.
+        struct CheckStackGuard<'a> {
+            this: &'a ReactiveSystemRef<super::ReactiveSystem>,
+            stack: Vec<LinkKey>,
+        }
+        impl Drop for CheckStackGuard<'_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                self.stack.clear();
+                let mut sys = self.this.borrow_mut();
+                if self.stack.capacity() > sys.check_stack.capacity() {
+                    sys.check_stack = std::mem::take(&mut self.stack);
+                }
+            }
+        }
+
+        let mut stack_guard = CheckStackGuard {
+            this,
+            stack: {
+                let mut sys = this.borrow_mut();
+                let mut s = std::mem::take(&mut sys.check_stack);
+                s.clear();
+                s
+            },
+        };
+        let stack = &mut stack_guard.stack;
+
+        let mut check_depth = 0usize;
         let mut dirty = false;
-        this.borrow_mut().stack.clear();
+
         'top: loop {
-            // Read phase: one guard covers this step's reads, including
-            // next_dep. next_dep stays valid only while no getter has run
-            // since it was read; the MUTABLE|DIRTY branch may run one and
-            // must re-read it.
+            // Read phase: validate link and sub liveness on every step because
+            // previous iterations may have executed user getters.
             let (dep, dep_flags, sub_dirty, mut next_dep) = {
                 let sys = this.borrow();
-                let l = &sys.links[link];
+                if !sys.nodes.is_alive(sub) {
+                    return false;
+                }
+                let Some(l) = sys.links.get(link) else {
+                    return dirty;
+                };
                 let dep = l.dep_idx();
+                if !sys.nodes.is_alive(dep) {
+                    return dirty;
+                }
                 (
                     dep,
                     sys.nodes.hot(dep).flags,
@@ -151,28 +196,38 @@ impl super::ReactiveSystem {
                 // update() runs the dep's getter (user code) — no borrow held.
                 if Self::update(this, dep) {
                     let mut sys = this.borrow_mut();
-                    let subs = sys.nodes.hot(dep).subs.unwrap();
-                    if sys.links[subs].next_sub.is_some() {
-                        sys.shallow_propagate(subs);
+                    if sys.nodes.is_alive(dep) {
+                        if let Some(subs) = sys.nodes.hot(dep).subs {
+                            if sys.links[subs].next_sub.is_some() {
+                                sys.shallow_propagate(subs);
+                            }
+                        }
                     }
                     dirty = true;
                 } else {
-                    // The getter ran: the dep chain may have been re-linked,
-                    // so refresh next_dep instead of using the stale read.
-                    next_dep = this.borrow().links[link].next_dep;
+                    // The getter ran: the dep chain may have been re-linked or unlinked,
+                    // so refresh next_dep safely.
+                    next_dep = this.borrow().links.get(link).and_then(|l| l.next_dep);
                 }
             } else if dep_flags.contains(ReactiveFlags::MUTABLE | ReactiveFlags::PENDING) {
-                link = {
+                let child_deps = {
                     let mut sys = this.borrow_mut();
-                    let l = &sys.links[link];
-                    if l.next_sub.is_some() || l.prev_sub.is_some() {
-                        sys.stack.push(link);
+                    if let Some(d) = sys.nodes.hot(dep).deps {
+                        stack.push(link);
+                        Some(d)
+                    } else {
+                        // Dependency lost all its deps while PENDING (e.g. its
+                        // only dep was disposed); clear PENDING cleanly.
+                        sys.nodes.hot_mut(dep).flags.remove(ReactiveFlags::PENDING);
+                        None
                     }
-                    sys.nodes.hot(dep).deps.unwrap()
                 };
-                sub = dep;
-                check_depth += 1;
-                continue 'top;
+                if let Some(d) = child_deps {
+                    link = d;
+                    sub = dep;
+                    check_depth += 1;
+                    continue 'top;
+                }
             }
 
             if !dirty {
@@ -184,40 +239,41 @@ impl super::ReactiveSystem {
 
             while check_depth > 0 {
                 check_depth -= 1;
-                let (first_sub, has_multiple_subs, next_link) = {
-                    let mut sys = this.borrow_mut();
-                    let first_sub = sys.nodes.hot(sub).subs.unwrap();
-                    let has_multiple_subs = sys.links[first_sub].next_sub.is_some();
-                    let next_link = if has_multiple_subs {
-                        sys.stack.pop().unwrap()
-                    } else {
-                        first_sub
-                    };
-                    (first_sub, has_multiple_subs, next_link)
-                };
-                link = next_link;
+                link = stack.pop().unwrap();
 
                 if dirty {
                     // update() runs the sub's getter (user code) — no borrow held.
                     if Self::update(this, sub) {
-                        if has_multiple_subs {
-                            this.borrow_mut().shallow_propagate(first_sub);
+                        let mut sys = this.borrow_mut();
+                        if sys.nodes.is_alive(sub) {
+                            if let Some(first_sub) = sys.nodes.hot(sub).subs {
+                                if sys.links[first_sub].next_sub.is_some() {
+                                    sys.shallow_propagate(first_sub);
+                                }
+                            }
                         }
-                        sub = this.borrow().links[link].sub;
+                        let Some(l) = sys.links.get(link) else {
+                            return true;
+                        };
+                        sub = l.sub;
                         continue;
                     }
                     dirty = false;
                 } else {
-                    this.borrow_mut()
-                        .nodes
-                        .hot_mut(sub)
-                        .flags
-                        .remove(ReactiveFlags::PENDING);
+                    let mut sys = this.borrow_mut();
+                    if sys.nodes.is_alive(sub) {
+                        sys.nodes
+                            .hot_mut(sub)
+                            .flags
+                            .remove(ReactiveFlags::PENDING);
+                    }
                 }
 
                 let (next_sub, next_dep) = {
                     let sys = this.borrow();
-                    let l = &sys.links[link];
+                    let Some(l) = sys.links.get(link) else {
+                        return dirty;
+                    };
                     (l.sub, l.next_dep)
                 };
                 sub = next_sub;

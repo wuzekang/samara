@@ -1,4 +1,4 @@
-use crate::system::ReactiveSystemRef;
+use crate::system::{DropBag, ReactiveSystemRef};
 use crate::{
     flags::ReactiveFlags,
     types::{NodeIdx, NodeInner, NodeKey},
@@ -48,6 +48,60 @@ impl super::ReactiveSystem {
         c.next = None;
     }
 
+    /// Ensure `current_scope` and `active_sub` never point to a node being
+    /// removed (prevents dangling `NodeIdx` and self-parenting cycles on slot reuse).
+    fn detach_active_handles(&mut self, dying: NodeIdx) {
+        if self.active_sub.get() == Some(dying) {
+            self.active_sub.set(None);
+        }
+        if self.current_scope.get() == dying {
+            let mut ancestor = self.nodes.cold(dying).parent;
+            while let Some(p) = ancestor {
+                if p != dying && self.nodes.is_alive(p) {
+                    self.current_scope.set(p);
+                    return;
+                }
+                ancestor = self.nodes.cold(p).parent;
+            }
+            self.current_scope.set(self.root);
+        }
+    }
+
+    /// Remove a single node from `nodes`, deferring any `SignalNode` or
+    /// `Computed` drops into `bag` (or `deferred_computed_drops` when read
+    /// guards are active) so user `Drop` impls never run under system borrow.
+    fn remove_node_into(&mut self, idx: NodeIdx, bag: &mut DropBag) {
+        self.detach_active_handles(idx);
+        if let Some(ctx) = self.contexts.remove(&idx) {
+            bag.contexts.push(ctx);
+        }
+        if let Some(cl) = self.cleanups.remove(&idx) {
+            bag.cleanups.push(cl);
+        }
+        self.scoped_cancels.remove(&idx);
+        let read_borrows = self.nodes.hot(idx).read_borrows;
+        let key = self.nodes.key_of(idx);
+        match self.nodes.remove(idx) {
+            NodeInner::Signal(sig_idx) => {
+                if let Some(sig_node) = self.signals.remove(sig_idx) {
+                    bag.signals.push(sig_node);
+                }
+            }
+            NodeInner::Computed(inner) => {
+                if read_borrows > 0 {
+                    self.deferred_computed_drops
+                        .insert(key, (read_borrows, inner));
+                } else {
+                    bag.inners.push(NodeInner::Computed(inner));
+                }
+            }
+            other @ NodeInner::Effect(_) => {
+                bag.inners.push(other);
+            }
+            NodeInner::None => {}
+        }
+    }
+
     /// Update a computed node and return whether it changed
     #[inline]
     pub fn update_computed(this: &ReactiveSystemRef<Self>, node: NodeIdx) -> bool {
@@ -64,65 +118,91 @@ impl super::ReactiveSystem {
         node: NodeIdx,
         reset_tail: bool,
     ) -> bool {
-        let (node_key, prev_sub, mut taken) = {
+        let (node_key, prev_sub, taken) = {
             let mut sys = this.borrow_mut();
-            sys.cycle = sys.cycle.wrapping_add(1);
-            let prev_sub = sys.set_active_sub(Some(node));
             let node_key = sys.nodes.key_of(node);
-            let hot = sys.nodes.hot_mut(node);
+            let hot = sys.nodes.hot(node);
             // RECURSED_CHECK at entry means an update of this node is
             // already in flight (its getter is on the stack): a cycle.
             if hot.flags.contains(ReactiveFlags::RECURSED_CHECK) {
                 panic!("Computed re-entered recursively");
             }
+            // Refuse to overwrite cached `T` while a `ComputedRef`, `with()`,
+            // or `Clone` holds a `&T` reference into this node. Keep DIRTY set
+            // so once the borrow is dropped, the next read recomputes even
+            // though `check_dirty` already consumed upstream signals' DIRTY.
+            if hot.read_borrows > 0 {
+                let hot_mut = sys.nodes.hot_mut(node);
+                hot_mut.flags = hot_mut.flags | ReactiveFlags::DIRTY;
+                panic!("Cannot recompute Computed while it is borrowed");
+            }
+            let Some(taken) = sys.nodes.take_computed(node) else {
+                panic!("Computed re-entered while borrowed");
+            };
+            sys.cycle = sys.cycle.wrapping_add(1);
+            let prev_sub = sys.set_active_sub(Some(node));
+            let hot = sys.nodes.hot_mut(node);
             if reset_tail {
                 hot.deps_tail = None;
             }
             hot.flags = ReactiveFlags::MUTABLE | ReactiveFlags::RECURSED_CHECK;
-            // Swap the getter storage out so the call below runs with no
-            // system borrow held (user code may re-enter freely). While
-            // the getter runs, inner is None: a recursive read of this
-            // computed panics ("Node is not a Computed") instead of
-            // aliasing the in-flight update.
-            let taken = sys.nodes.take_computed(node);
             (node_key, prev_sub, taken)
         };
 
-        let dirty = match &mut taken {
-            Some(inner) => inner.update(),
-            None => false,
+        // RAII guard handles unwinding only; the normal path restores directly
+        // and forgets the guard so LLVM omits cold cleanup glue on the hot path.
+        struct UpdateUnwindGuard<'a> {
+            this: &'a ReactiveSystemRef<super::ReactiveSystem>,
+            node_key: NodeKey,
+            prev_sub: Option<NodeIdx>,
+            taken: Option<Box<dyn crate::types::ComputedOps>>,
+        }
+        impl Drop for UpdateUnwindGuard<'_> {
+            #[cold]
+            fn drop(&mut self) {
+                let mut sys = self.this.borrow_mut();
+                sys.active_sub.set(self.prev_sub);
+                if let Some(idx) = sys.nodes.resolve(self.node_key) {
+                    if let Some(inner) = self.taken.take() {
+                        *sys.nodes.inner_mut(idx) = NodeInner::Computed(inner);
+                    }
+                    let hot = sys.nodes.hot_mut(idx);
+                    hot.flags.remove(ReactiveFlags::RECURSED_CHECK);
+                    // Getter panicked: leave DIRTY so the next read retries.
+                    hot.flags = hot.flags | ReactiveFlags::DIRTY;
+                }
+            }
+        }
+
+        let mut guard = UpdateUnwindGuard {
+            this,
+            node_key,
+            prev_sub,
+            taken: Some(taken),
         };
 
-        {
-            let mut sys = this.borrow_mut();
-            sys.active_sub.set(prev_sub);
-            let purge_start = if let Some(idx) = sys.nodes.resolve(node_key) {
-                if let Some(inner) = taken {
-                    *sys.nodes.inner_mut(idx) = NodeInner::Computed(inner);
-                }
+        let dirty = guard.taken.as_mut().unwrap().update();
+        let taken = guard.taken.take();
+        std::mem::forget(guard);
+
+        let mut sys = this.borrow_mut();
+        sys.active_sub.set(prev_sub);
+        if let Some(idx) = sys.nodes.resolve(node_key) {
+            if let Some(inner) = taken {
+                *sys.nodes.inner_mut(idx) = NodeInner::Computed(inner);
+            }
+            let (deps, deps_tail) = {
                 let hot = sys.nodes.hot_mut(idx);
                 hot.flags.remove(ReactiveFlags::RECURSED_CHECK);
-                let deps = hot.deps;
-                let deps_tail = hot.deps_tail;
-                if let Some(tail) = deps_tail {
-                    sys.links[tail].next_dep
-                } else {
-                    deps
-                }
-            } else {
-                // The getter disposed this node's scope; `taken` still
-                // owns the getter and frees it when dropped at block end.
-                None
+                (hot.deps, hot.deps_tail)
             };
-            if let Some(mut dep_key) = purge_start {
-                loop {
-                    let next = sys.links[dep_key].next_dep;
-                    sys.unlink(dep_key);
-                    match next {
-                        Some(n) => dep_key = n,
-                        None => break,
-                    }
-                }
+            // Fast check: skip `purge_deps` when no trailing stale deps exist.
+            let has_stale = match deps_tail {
+                Some(tail) => sys.links[tail].next_dep.is_some(),
+                None => deps.is_some(),
+            };
+            if has_stale {
+                sys.purge_deps(idx, false);
             }
         }
 
@@ -138,110 +218,182 @@ impl super::ReactiveSystem {
     /// Update a node (computed or signal) and return whether it changed
     #[inline]
     pub fn update(this: &ReactiveSystemRef<Self>, node: NodeIdx) -> bool {
-        if this.borrow().nodes.hot(node).deps_tail.is_some() {
+        let is_computed = {
+            let sys = this.borrow();
+            if !sys.nodes.is_alive(node) {
+                return false;
+            }
+            matches!(sys.nodes.inner(node), NodeInner::Computed(_))
+        };
+        if is_computed {
             Self::update_computed(this, node)
         } else {
-            this.borrow_mut().update_signal(node);
+            let mut sys = this.borrow_mut();
+            if !sys.nodes.is_alive(node) {
+                return false;
+            }
+            sys.update_signal(node);
             true
         }
     }
 
-    pub fn cleanup_scope(this: &ReactiveSystemRef<Self>, node: NodeIdx) {
-        let mut current = this.borrow().nodes.cold(node).child;
-        while let Some(child) = current {
-            current = this.borrow().nodes.cold(child).next;
-            let is_scope_like = matches!(
-                this.borrow().nodes.inner(child),
-                NodeInner::Effect(_) | NodeInner::None
-            );
-            if is_scope_like {
-                Self::cleanup_scope(this, child)
+    /// Run cleanup callbacks and cancel `ScopedFuture`s for `node` and all
+    /// descendant scopes (children first). Uses `NodeKey` snapshots so a
+    /// cleanup callback that disposes a sibling scope cannot cause stale reads.
+    pub fn cleanup_scope(this: &ReactiveSystemRef<Self>, node: NodeKey) {
+        let child_keys: Vec<NodeKey> = {
+            let sys = this.borrow();
+            let Some(idx) = sys.nodes.resolve(node) else {
+                return;
+            };
+            let mut keys = Vec::new();
+            let mut current = sys.nodes.cold(idx).child;
+            while let Some(child) = current {
+                current = sys.nodes.cold(child).next;
+                if matches!(
+                    sys.nodes.inner(child),
+                    NodeInner::Effect(_) | NodeInner::None
+                ) {
+                    keys.push(sys.nodes.key_of(child));
+                }
+            }
+            keys
+        };
+
+        for child_key in child_keys {
+            Self::cleanup_scope(this, child_key);
+        }
+
+        let (cancels, cleanups) = {
+            let mut sys = this.borrow_mut();
+            let Some(idx) = sys.nodes.resolve(node) else {
+                return;
+            };
+            let cancels = sys.scoped_cancels.remove(&idx);
+            let cleanups = sys.cleanups.remove(&idx);
+            (cancels, cleanups)
+        };
+
+        if let Some(cancels) = cancels {
+            for (_, state) in cancels {
+                state.cancel();
             }
         }
-        if let Some(cleanups) = { this.borrow_mut().cleanups.remove(&node) } {
+
+        if let Some(cleanups) = cleanups {
+            struct RestoreActiveSub<'a> {
+                this: &'a ReactiveSystemRef<super::ReactiveSystem>,
+                prev_sub: Option<NodeIdx>,
+            }
+            impl Drop for RestoreActiveSub<'_> {
+                fn drop(&mut self) {
+                    let sys = self.this.borrow();
+                    let next = self.prev_sub.filter(|&i| sys.nodes.is_alive(i));
+                    sys.active_sub.set(next);
+                }
+            }
             let prev_sub = this.borrow().set_active_sub(None);
+            let _guard = RestoreActiveSub { this, prev_sub };
             for cleanup in cleanups.into_iter().rev() {
                 cleanup();
             }
-            this.borrow().active_sub.set(prev_sub);
         }
     }
 
-    /// Cleanup children of a node
-    pub fn purge_child(&mut self, node: NodeIdx) {
+    /// Cleanup children of a node, collecting removed payloads into `bag` so
+    /// user `Drop` impls execute after the system borrow ends.
+    pub fn purge_child(&mut self, node: NodeIdx, bag: &mut DropBag) {
         let mut current = self.nodes.cold(node).child;
         while let Some(child) = current {
             current = self.nodes.cold(child).next;
 
             match self.nodes.inner(child) {
                 NodeInner::Effect(_) | NodeInner::None => {
-                    self.purge_scope(child);
+                    self.purge_scope(child, bag);
                 }
                 NodeInner::Computed(_) | NodeInner::Signal(_) => {
                     self.purge_node(child);
                 }
             }
 
-            self.contexts.remove(&child);
-            self.cleanups.remove(&child);
-            if let NodeInner::Signal(sig_idx) = self.nodes.remove(child) {
-                self.signals.remove(sig_idx);
-            }
+            self.remove_node_into(child, bag);
         }
 
         self.nodes.cold_mut(node).child = None;
     }
 
     /// Cleanup a scope node
-    pub fn purge_scope(&mut self, node: NodeIdx) {
-        self.purge_child(node);
+    pub fn purge_scope(&mut self, node: NodeIdx, bag: &mut DropBag) {
+        self.purge_child(node, bag);
 
         let hot = self.nodes.hot_mut(node);
         hot.deps_tail = None;
         hot.flags = ReactiveFlags::NONE;
         self.purge_deps(node, false);
-
-        let subs = self.nodes.hot(node).subs;
-        if let Some(subs) = subs {
-            self.unlink(subs);
-        }
+        self.purge_subs(node);
     }
 
     /// Remove all links from a node (idempotent)
     pub fn purge_node(&mut self, node: NodeIdx) {
-        // Purge all dependency links (to avoid accessing removed child nodes later)
         self.purge_deps(node, true);
-
-        // Purge all subscriber links (links FROM other nodes TO this node)
-        // This is critical to prevent accessing already-deleted nodes during unlink()
         self.purge_subs(node);
     }
 
-    /// Fully dispose a node (cleanup and remove)
+    /// Fully dispose a node (cleanup and remove). Disposing the root scope
+    /// cleans up all root children/state without destroying the root node itself.
     pub fn dispose_scope(this: &ReactiveSystemRef<Self>, node: NodeKey) {
-        let Some(idx) = this.borrow().nodes.resolve(node) else {
-            return;
+        let is_root = {
+            let sys = this.borrow();
+            let Some(idx) = sys.nodes.resolve(node) else {
+                return;
+            };
+            idx == sys.root
         };
-        Self::cleanup_scope(this, idx);
-        let mut sys = this.borrow_mut();
-        // Re-check in case a cleanup callback already disposed this scope.
-        let Some(idx) = sys.nodes.resolve(node) else {
+        if is_root {
+            Self::cleanup(this);
             return;
-        };
-        sys.purge_scope(idx);
-        sys.unlink_child(idx);
-        sys.contexts.remove(&idx);
-        sys.cleanups.remove(&idx);
-        if let NodeInner::Signal(sig_idx) = sys.nodes.remove(idx) {
-            sys.signals.remove(sig_idx);
         }
+
+        Self::cleanup_scope(this, node);
+        let bag = {
+            let mut sys = this.borrow_mut();
+            let mut bag = DropBag::default();
+            // Re-check in case a cleanup callback already disposed this scope.
+            if let Some(idx) = sys.nodes.resolve(node) {
+                sys.purge_scope(idx, &mut bag);
+                sys.unlink_child(idx);
+                sys.remove_node_into(idx, &mut bag);
+            }
+            bag
+        };
+        drop(bag);
     }
 
     pub fn cleanup(this: &ReactiveSystemRef<Self>) {
-        let node = this.borrow().root;
-        Self::cleanup_scope(this, node);
-        let mut sys = this.borrow_mut();
-        sys.purge_scope(node);
-        sys.unlink_child(node);
+        let root_key = {
+            let sys = this.borrow();
+            sys.nodes.key_of(sys.root)
+        };
+        Self::cleanup_scope(this, root_key);
+        let bag = {
+            let mut sys = this.borrow_mut();
+            let mut bag = DropBag::default();
+            let root = sys.root;
+            sys.purge_scope(root, &mut bag);
+            sys.unlink_child(root);
+            if let Some(ctx) = sys.contexts.remove(&root) {
+                bag.contexts.push(ctx);
+            }
+            if let Some(cl) = sys.cleanups.remove(&root) {
+                bag.cleanups.push(cl);
+            }
+            sys.scoped_cancels.remove(&root);
+            sys.current_scope.set(root);
+            sys.active_sub.set(None);
+            sys.notify_index = 0;
+            sys.queued_length = 0;
+            bag
+        };
+        drop(bag);
     }
 }

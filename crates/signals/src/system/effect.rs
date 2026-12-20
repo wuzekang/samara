@@ -1,4 +1,4 @@
-use crate::system::ReactiveSystemRef;
+use crate::system::{DropBag, ReactiveSystemRef};
 use crate::types::Location;
 use crate::types::{EffectNode, Link, NodeIdx, NodeInner, NodeKey, ReactiveFlags};
 
@@ -28,10 +28,7 @@ impl super::ReactiveSystem {
         caller: Location,
         extra_flags: ReactiveFlags,
     ) -> NodeKey {
-        // The closure stays local for the initial run; the node is created
-        // with inner == None and receives it afterwards, so the initial run
-        // needs no take/restore round-trip at all.
-        let mut effect: Box<F> = Box::new(effect);
+        let effect: Box<dyn FnMut()> = Box::new(effect);
 
         let (prev_scope, prev_sub, node_key) = {
             let mut sys = this.borrow_mut();
@@ -45,7 +42,6 @@ impl super::ReactiveSystem {
                 caller,
             );
 
-            // Link this effect/scope node to parent's children list
             sys.link_child(idx);
 
             let prev_sub = sys.set_active_sub(Some(idx));
@@ -53,7 +49,6 @@ impl super::ReactiveSystem {
                 sys.link(idx, prev_sub, 0);
             }
 
-            // Set this node as current scope during effect execution
             let prev_scope = sys.current_scope.get();
             sys.current_scope.set(idx);
             sys.run_depth += 1;
@@ -61,46 +56,102 @@ impl super::ReactiveSystem {
             (prev_scope, prev_sub, key)
         };
 
-        // Initial run: user code — no system borrow held.
-        (*effect)();
+        // RAII guard guarantees `run_depth`, `current_scope`, `active_sub`,
+        // closure restoration, and `RECURSED_CHECK` cleanup even on unwind.
+        struct InitRunGuard<'a> {
+            this: &'a ReactiveSystemRef<super::ReactiveSystem>,
+            node_key: NodeKey,
+            prev_scope: NodeIdx,
+            prev_sub: Option<NodeIdx>,
+            effect: Option<Box<dyn FnMut()>>,
+            needs_cascade: bool,
+        }
+        impl Drop for InitRunGuard<'_> {
+            fn drop(&mut self) {
+                let mut sys = self.this.borrow_mut();
+                sys.run_depth -= 1;
+                let restored_scope = if sys.nodes.is_alive(self.prev_scope) {
+                    self.prev_scope
+                } else {
+                    sys.root
+                };
+                sys.current_scope.set(restored_scope);
+                let restored_sub = self.prev_sub.filter(|&i| sys.nodes.is_alive(i));
+                sys.active_sub.set(restored_sub);
+                if let Some(idx) = sys.nodes.resolve(self.node_key) {
+                    if let Some(effect) = self.effect.take() {
+                        *sys.nodes.inner_mut(idx) = NodeInner::Effect(EffectNode { effect });
+                    }
+                    let hot = sys.nodes.hot_mut(idx);
+                    hot.flags.remove(ReactiveFlags::RECURSED_CHECK);
+                    if hot
+                        .flags
+                        .contains(ReactiveFlags::RECURSED | ReactiveFlags::CASCADE)
+                    {
+                        hot.flags = ReactiveFlags::PENDING
+                            | ReactiveFlags::WATCHING
+                            | ReactiveFlags::CASCADE
+                            | (hot.flags & ReactiveFlags::DIRTY);
+                        self.needs_cascade = true;
+                    }
+                }
+            }
+        }
 
         let needs_cascade = {
+            let mut guard = InitRunGuard {
+                this,
+                node_key,
+                prev_scope,
+                prev_sub,
+                effect: Some(effect),
+                needs_cascade: false,
+            };
+            // Initial run: user code — no system borrow held.
+            (guard.effect.as_mut().unwrap())();
+            // Run restoration explicitly so we can read `needs_cascade`.
             let mut sys = this.borrow_mut();
             sys.run_depth -= 1;
-            sys.current_scope.set(prev_scope);
-            sys.active_sub.set(prev_sub);
-            if let Some(idx) = sys.nodes.resolve(node_key) {
-                *sys.nodes.inner_mut(idx) = NodeInner::Effect(EffectNode { effect });
+            let restored_scope = if sys.nodes.is_alive(prev_scope) {
+                prev_scope
+            } else {
+                sys.root
+            };
+            sys.current_scope.set(restored_scope);
+            let restored_sub = prev_sub.filter(|&i| sys.nodes.is_alive(i));
+            sys.active_sub.set(restored_sub);
+            let cascade = if let Some(idx) = sys.nodes.resolve(node_key) {
+                if let Some(effect) = guard.effect.take() {
+                    *sys.nodes.inner_mut(idx) = NodeInner::Effect(EffectNode { effect });
+                }
                 let hot = sys.nodes.hot_mut(idx);
                 hot.flags.remove(ReactiveFlags::RECURSED_CHECK);
                 if hot
                     .flags
                     .contains(ReactiveFlags::RECURSED | ReactiveFlags::CASCADE)
                 {
-                    hot.flags = ReactiveFlags::DIRTY
+                    hot.flags = ReactiveFlags::PENDING
                         | ReactiveFlags::WATCHING
-                        | ReactiveFlags::RECURSED_CHECK
-                        | ReactiveFlags::CASCADE;
+                        | ReactiveFlags::CASCADE
+                        | (hot.flags & ReactiveFlags::DIRTY);
                     true
                 } else {
                     false
                 }
             } else {
-                // The effect disposed itself during the initial run;
-                // `effect` frees the closure when dropped.
                 false
-            }
+            };
+            std::mem::forget(guard);
+            cascade
         };
 
-        // Self-recursion (opt-in CASCADE): the initial body wrote a signal
-        // this effect depends on — continue running until the graph settles.
         if needs_cascade {
             Self::run(this, node_key);
         }
         node_key
     }
 
-    /// Create a new scope node
+    /// Create a new scope node (panic-safe).
     pub fn new_scope<F: FnOnce() + 'static>(
         this: &ReactiveSystemRef<Self>,
         f: F,
@@ -109,30 +160,44 @@ impl super::ReactiveSystem {
         let (prev_sub, prev_scope, scope_key) = {
             let mut sys = this.borrow_mut();
             let parent = sys.current_scope.get();
-            // Create scope node (effect without execution)
             let (idx, key) = sys.nodes.insert(
                 NodeInner::None,
                 ReactiveFlags::NONE,
                 Some(parent),
                 caller,
             );
-
-            // Link to parent's children list
             sys.link_child(idx);
-
-            // Set as current scope
             let prev_scope = sys.current_scope.get();
             sys.current_scope.set(idx);
             let prev_sub = sys.set_active_sub(Some(idx));
-
             (prev_sub, prev_scope, key)
         };
 
-        f();
+        struct ScopeRestore<'a> {
+            this: &'a ReactiveSystemRef<super::ReactiveSystem>,
+            prev_sub: Option<NodeIdx>,
+            prev_scope: NodeIdx,
+        }
+        impl Drop for ScopeRestore<'_> {
+            fn drop(&mut self) {
+                let sys = self.this.borrow();
+                let restored_sub = self.prev_sub.filter(|&i| sys.nodes.is_alive(i));
+                let restored_scope = if sys.nodes.is_alive(self.prev_scope) {
+                    self.prev_scope
+                } else {
+                    sys.root
+                };
+                sys.set_active_sub(restored_sub);
+                sys.current_scope.set(restored_scope);
+            }
+        }
 
-        let sys = this.borrow();
-        sys.set_active_sub(prev_sub);
-        sys.current_scope.set(prev_scope);
+        let _guard = ScopeRestore {
+            this,
+            prev_sub,
+            prev_scope,
+        };
+        f();
 
         scope_key
     }
@@ -143,21 +208,17 @@ impl super::ReactiveSystem {
             .nodes
             .resolve(parent)
             .expect("Scope accessed after cleanup");
-        // Create scope node with explicit parent
         let (idx, key) = self.nodes.insert(
             NodeInner::None,
             ReactiveFlags::NONE,
             Some(parent_idx),
             caller,
         );
-
-        // Link to parent's children list
         self.link_child(idx);
-
         key
     }
 
-    /// Run an effect
+    /// Run an effect (panic-safe).
     pub fn run(this: &ReactiveSystemRef<Self>, node: NodeKey) {
         loop {
             let (idx, flags, deps) = {
@@ -170,74 +231,148 @@ impl super::ReactiveSystem {
             };
             if flags.contains(ReactiveFlags::DIRTY)
                 || (flags.contains(ReactiveFlags::PENDING)
-                    && Self::check_dirty(this, deps.unwrap(), idx))
+                    && deps.is_some_and(|d| Self::check_dirty(this, d, idx)))
             {
-                let (mut taken, prev_scope, prev_sub) = {
+                let (taken, prev_scope, prev_sub) = {
                     let mut sys = this.borrow_mut();
-                    // The effect may have been disposed inside check_dirty's
-                    // getters (user code) — bail out instead of touching a
-                    // removed or reused slot.
                     let Some(idx) = sys.nodes.resolve(node) else {
                         return;
                     };
                     // Grab the closure FIRST: a nested flush may re-enter this
-                    // node while its body is in flight (inner == None). Skip in
-                    // that case — the in-flight run settles the pending state.
+                    // node while its body is in flight (inner == None).
                     let Some(effect) = sys.nodes.take_effect(idx) else {
                         return;
                     };
                     sys.cycle = sys.cycle.wrapping_add(1);
                     let hot = sys.nodes.hot_mut(idx);
                     hot.deps_tail = None;
-                    // Preserve opt-in flags (CASCADE) across re-runs.
                     hot.flags = ReactiveFlags::WATCHING
                         | ReactiveFlags::RECURSED_CHECK
                         | (hot.flags & ReactiveFlags::CASCADE);
 
-                    // Fast path for leaf effects (no child nodes and no registered
-                    // cleanups): skip cleanup_scope's HashMap probe, purge_child,
-                    // and the extra borrow/resolve round-trip.
                     let has_child = sys.nodes.cold(idx).child.is_some();
-                    let maybe_has_cleanups = !sys.cleanups.is_empty();
+                    let maybe_has_cleanups =
+                        !sys.cleanups.is_empty() || !sys.scoped_cancels.is_empty();
                     if !has_child && !maybe_has_cleanups {
                         let prev_sub = sys.set_active_sub(Some(idx));
                         let prev_scope = sys.current_scope.get();
                         sys.current_scope.set(idx);
                         sys.run_depth += 1;
-                        (Some(effect), prev_scope, prev_sub)
+                        (effect, prev_scope, prev_sub)
                     } else {
                         drop(sys);
-                        // cleanup_scope runs user cleanup callbacks — no borrow held inside.
-                        Self::cleanup_scope(this, idx);
-
-                        let mut sys = this.borrow_mut();
-                        let Some(idx) = sys.nodes.resolve(node) else {
-                            return;
-                        };
-                        if sys.nodes.cold(idx).child.is_some() {
-                            sys.purge_child(idx);
+                        // Protect `effect` closure if cleanup_scope panics!
+                        struct CleanupUnwindGuard<'a> {
+                            this: &'a ReactiveSystemRef<super::ReactiveSystem>,
+                            node: NodeKey,
+                            effect: Option<Box<dyn FnMut()>>,
                         }
-                        let prev_sub = sys.set_active_sub(Some(idx));
-                        let prev_scope = sys.current_scope.get();
-                        sys.current_scope.set(idx);
-                        sys.run_depth += 1;
-                        (Some(effect), prev_scope, prev_sub)
+                        impl Drop for CleanupUnwindGuard<'_> {
+                            fn drop(&mut self) {
+                                if let Some(effect) = self.effect.take() {
+                                    let mut sys = self.this.borrow_mut();
+                                    if let Some(idx) = sys.nodes.resolve(self.node) {
+                                        *sys.nodes.inner_mut(idx) =
+                                            NodeInner::Effect(EffectNode { effect });
+                                        sys.nodes
+                                            .hot_mut(idx)
+                                            .flags
+                                            .remove(ReactiveFlags::RECURSED_CHECK);
+                                    }
+                                }
+                            }
+                        }
+                        let mut cguard = CleanupUnwindGuard {
+                            this,
+                            node,
+                            effect: Some(effect),
+                        };
+                        Self::cleanup_scope(this, node);
+                        let effect = cguard.effect.take().unwrap();
+                        drop(cguard);
+
+                        let (bag, state) = {
+                            let mut sys = this.borrow_mut();
+                            let mut bag = DropBag::default();
+                            let Some(idx) = sys.nodes.resolve(node) else {
+                                return;
+                            };
+                            if sys.nodes.cold(idx).child.is_some() {
+                                sys.purge_child(idx, &mut bag);
+                            }
+                            let prev_sub = sys.set_active_sub(Some(idx));
+                            let prev_scope = sys.current_scope.get();
+                            sys.current_scope.set(idx);
+                            sys.run_depth += 1;
+                            (bag, (effect, prev_scope, prev_sub))
+                        };
+                        drop(bag);
+                        state
                     }
                 };
 
-                // Effect body runs here (user code) — no system borrow held.
-                if let Some(effect) = &mut taken {
-                    effect();
+                // RAII guard ensures run_depth, current_scope, active_sub,
+                // closure, and flags are restored even if the effect body panics.
+                struct RunGuard<'a> {
+                    this: &'a ReactiveSystemRef<super::ReactiveSystem>,
+                    node: NodeKey,
+                    prev_scope: NodeIdx,
+                    prev_sub: Option<NodeIdx>,
+                    taken: Option<Box<dyn FnMut()>>,
+                    finished: bool,
+                }
+                impl Drop for RunGuard<'_> {
+                    fn drop(&mut self) {
+                        let mut sys = self.this.borrow_mut();
+                        sys.run_depth -= 1;
+                        let restored_scope = if sys.nodes.is_alive(self.prev_scope) {
+                            self.prev_scope
+                        } else {
+                            sys.root
+                        };
+                        sys.current_scope.set(restored_scope);
+                        let restored_sub = self.prev_sub.filter(|&i| sys.nodes.is_alive(i));
+                        sys.active_sub.set(restored_sub);
+                        if let Some(idx) = sys.nodes.resolve(self.node) {
+                            if let Some(effect) = self.taken.take() {
+                                *sys.nodes.inner_mut(idx) =
+                                    NodeInner::Effect(EffectNode { effect });
+                            }
+                            sys.nodes
+                                .hot_mut(idx)
+                                .flags
+                                .remove(ReactiveFlags::RECURSED_CHECK);
+                            if self.finished {
+                                sys.purge_deps(idx, false);
+                            }
+                        }
+                    }
                 }
 
-                // Restore previous scope & check self-recursion (opt-in CASCADE).
                 let recursed = {
+                    let mut guard = RunGuard {
+                        this,
+                        node,
+                        prev_scope,
+                        prev_sub,
+                        taken: Some(taken),
+                        finished: false,
+                    };
+                    // Effect body runs here (user code) — no system borrow held.
+                    (guard.taken.as_mut().unwrap())();
+
                     let mut sys = this.borrow_mut();
                     sys.run_depth -= 1;
-                    sys.current_scope.set(prev_scope);
-                    sys.active_sub.set(prev_sub);
-                    if let Some(idx) = sys.nodes.resolve(node) {
-                        if let Some(effect) = taken {
+                    let restored_scope = if sys.nodes.is_alive(prev_scope) {
+                        prev_scope
+                    } else {
+                        sys.root
+                    };
+                    sys.current_scope.set(restored_scope);
+                    let restored_sub = prev_sub.filter(|&i| sys.nodes.is_alive(i));
+                    sys.active_sub.set(restored_sub);
+                    let cascade = if let Some(idx) = sys.nodes.resolve(node) {
+                        if let Some(effect) = guard.taken.take() {
                             *sys.nodes.inner_mut(idx) = NodeInner::Effect(EffectNode { effect });
                         }
                         let (deps, deps_tail, cascade) = {
@@ -247,34 +382,28 @@ impl super::ReactiveSystem {
                                 .flags
                                 .contains(ReactiveFlags::RECURSED | ReactiveFlags::CASCADE);
                             if cascade {
-                                hot.flags = ReactiveFlags::DIRTY
+                                hot.flags = ReactiveFlags::PENDING
                                     | ReactiveFlags::WATCHING
-                                    | ReactiveFlags::RECURSED_CHECK
-                                    | ReactiveFlags::CASCADE;
+                                    | ReactiveFlags::CASCADE
+                                    | (hot.flags & ReactiveFlags::DIRTY);
                             }
                             (hot.deps, hot.deps_tail, cascade)
                         };
-                        let purge_start = if let Some(tail) = deps_tail {
-                            sys.links[tail].next_dep
-                        } else {
-                            deps
+                        let has_stale = match deps_tail {
+                            Some(tail) => sys.links[tail].next_dep.is_some(),
+                            None => deps.is_some(),
                         };
-                        if let Some(mut dep_key) = purge_start {
-                            loop {
-                                let next = sys.links[dep_key].next_dep;
-                                sys.unlink(dep_key);
-                                match next {
-                                    Some(n) => dep_key = n,
-                                    None => break,
-                                }
-                            }
+                        if has_stale {
+                            sys.purge_deps(idx, false);
                         }
                         cascade
                     } else {
-                        // The effect disposed itself; `taken` frees the closure.
                         false
-                    }
+                    };
+                    std::mem::forget(guard);
+                    cascade
                 };
+
                 if recursed {
                     continue;
                 }
@@ -290,13 +419,8 @@ impl super::ReactiveSystem {
         }
     }
 
-    /// Trigger a reactive function
+    /// Trigger a reactive function (panic-safe).
     pub fn trigger<F: Fn() + 'static>(this: &ReactiveSystemRef<Self>, f: F, caller: Location) {
-        // Create a temporary subscriber node. RECURSED_CHECK marks this sub as
-        // mid-run (like an executing effect), so writes inside `f` to already-read
-        // deps take the recursed-write path instead of notify-queueing this
-        // non-effect node. Batching defers those writes' flush so `f`'s reads
-        // and writes settle as one atomic change set.
         let (sub_idx, prev_sub) = {
             let mut sys = this.borrow_mut();
             let parent = sys.current_scope.get();
@@ -311,30 +435,55 @@ impl super::ReactiveSystem {
             (sub_idx, prev_sub)
         };
 
+        struct TriggerGuard<'a> {
+            this: &'a ReactiveSystemRef<super::ReactiveSystem>,
+            sub_idx: NodeIdx,
+            prev_sub: Option<NodeIdx>,
+            armed: bool,
+        }
+        impl Drop for TriggerGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut sys = self.this.borrow_mut();
+                    let restored_sub = self.prev_sub.filter(|&i| sys.nodes.is_alive(i));
+                    sys.active_sub.set(restored_sub);
+                    sys.nodes.hot_mut(self.sub_idx).flags = ReactiveFlags::NONE;
+                    sys.purge_deps(self.sub_idx, true);
+                    sys.nodes.remove(self.sub_idx);
+                    sys.abort_batch();
+                }
+            }
+        }
+
+        let mut guard = TriggerGuard {
+            this,
+            sub_idx,
+            prev_sub,
+            armed: true,
+        };
         f();
+        guard.armed = false;
 
         let should_flush = {
             let mut sys = this.borrow_mut();
-            sys.active_sub.set(prev_sub);
+            let restored_sub = prev_sub.filter(|&i| sys.nodes.is_alive(i));
+            sys.active_sub.set(restored_sub);
             let inner_write = sys.run_depth > 0;
 
-            // Unlink all dependencies
-            let mut current = sys.nodes.hot(sub_idx).deps;
-            while let Some(link_key) = current {
-                let Link { dep, next_dep, .. } = sys.links[link_key];
+            sys.nodes.hot_mut(sub_idx).flags = ReactiveFlags::NONE;
+            while let Some(link_key) = sys.nodes.hot(sub_idx).deps {
+                let Link { dep, .. } = sys.links[link_key];
                 let dep = dep.unwrap();
-                current = next_dep;
                 sys.unlink(link_key);
 
-                let subs = sys.nodes.hot(dep).subs;
-                if let Some(subs) = subs {
-                    sys.nodes.hot_mut(sub_idx).flags = ReactiveFlags::NONE;
-                    sys.propagate(subs, inner_write);
-                    sys.shallow_propagate(subs);
+                if sys.nodes.is_alive(dep) {
+                    if let Some(subs) = sys.nodes.hot(dep).subs {
+                        sys.propagate(subs, inner_write);
+                        sys.shallow_propagate(subs);
+                    }
                 }
             }
 
-            // Remove the temporary node before flushing
             sys.nodes.remove(sub_idx);
             sys.batch_depth -= 1;
             sys.batch_depth == 0

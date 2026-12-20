@@ -99,7 +99,7 @@ where
     struct UntrackGuard(Option<NodeKey>);
     impl Drop for UntrackGuard {
         fn drop(&mut self) {
-            REACTIVE_SYSTEM.with(|ctx| ctx.restore_acative_sub(self.0));
+            REACTIVE_SYSTEM.with(|ctx| ctx.restore_active_sub(self.0));
         }
     }
     let _guard = UntrackGuard(REACTIVE_SYSTEM.with(|ctx| ctx.set_active_sub(None)));
@@ -149,7 +149,6 @@ impl Effect {
 ///
 /// Created by [`Effect::enter_context`].
 pub struct EffectContextGuard {
-    node: NodeKey,
     prev_scope: NodeKey,
     prev_sub: Option<NodeKey>,
     _local: Local,
@@ -164,7 +163,6 @@ impl EffectContextGuard {
             (prev_scope, prev_sub)
         });
         Self {
-            node,
             prev_scope,
             prev_sub,
             _local: PhantomData,
@@ -175,16 +173,10 @@ impl EffectContextGuard {
 impl Drop for EffectContextGuard {
     fn drop(&mut self) {
         REACTIVE_SYSTEM.with(|ctx| {
-            // The effect may have been disposed while its context was
-            // entered; restoring into a removed node would corrupt the
-            // current-scope chain, so fall back to the root.
-            let scope = if ctx.node_exists(self.node) {
-                self.prev_scope
-            } else {
-                ctx.root()
-            };
-            ctx.set_current_scope(scope);
-            ctx.restore_acative_sub(self.prev_sub);
+            // `set_current_scope` checks liveness of `prev_scope` and falls
+            // back to `root` only if `prev_scope` itself was disposed.
+            ctx.set_current_scope(self.prev_scope);
+            ctx.restore_active_sub(self.prev_sub);
         });
     }
 }

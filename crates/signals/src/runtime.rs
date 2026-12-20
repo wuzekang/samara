@@ -1,6 +1,8 @@
+use crate::future::CancelState;
 use crate::system::ReactiveSystemRef;
-use crate::types::{Location, RefCell};
+use crate::types::{Location, RefCell, SignalIdx};
 use crate::{NodeKey, system::ReactiveSystem};
+use std::rc::Rc;
 
 thread_local! {
     pub static REACTIVE_SYSTEM: ReactiveRuntime = ReactiveRuntime::new();
@@ -20,12 +22,17 @@ impl ReactiveRuntime {
     // Context methods
     #[inline]
     pub fn provide_context<T: 'static>(&self, value: T) {
-        self.inner.borrow_mut().provide_context(value);
+        let old = self.inner.borrow_mut().provide_context(value);
+        // Drop any displaced context value OUTSIDE the system borrow.
+        drop(old);
     }
 
     #[inline]
     pub fn use_context<T: 'static + Clone>(&self) -> Option<T> {
-        self.inner.borrow().use_context()
+        // Clone only the `Rc` pointer under borrow, then invoke `T::clone()`
+        // outside the system borrow so re-entrant `Clone` cannot alias.
+        let rc = self.inner.borrow().get_context_rc::<T>()?;
+        rc.downcast_ref::<T>().cloned()
     }
 
     #[inline]
@@ -78,7 +85,7 @@ impl ReactiveRuntime {
     }
 
     #[inline]
-    pub fn restore_acative_sub(&self, sub: Option<NodeKey>) {
+    pub fn restore_active_sub(&self, sub: Option<NodeKey>) {
         let sys = self.inner.borrow();
         let next = sub.and_then(|k| sys.nodes.resolve(k));
         sys.active_sub.set(next);
@@ -149,36 +156,36 @@ impl ReactiveRuntime {
     }
 
     #[inline]
+    pub fn computed_acquire_read(&self, node: NodeKey) {
+        self.inner.borrow_mut().computed_acquire_read(node);
+    }
+
+    #[inline]
+    pub fn computed_release_read(&self, node: NodeKey) {
+        let deferred = self.inner.borrow_mut().computed_release_read(node);
+        drop(deferred);
+    }
+
+    #[inline]
+    pub fn computed_value_ptr<T: 'static>(&self, node: NodeKey) -> *const T {
+        self.inner.borrow().computed_value_ptr::<T>(node)
+    }
+
+    #[inline]
     pub fn signal_new<T: 'static>(&self, initial: T, caller: Location) -> NodeKey {
         self.inner.borrow_mut().signal_new(initial, caller)
     }
 
-    /// Shared, downcast-checked pointer to a signal's value (read guards).
-    ///
-    /// Contract: the pointer is only valid while the node is alive and its
-    /// value is not swapped out (signal update/with); guard derefs re-fetch
-    /// it on every access and must not hold it across scope disposal.
+    /// Shared, downcast-checked pointer to a signal's value by `SignalIdx`.
     #[inline]
-    pub fn signal_value_ref<T: 'static>(&self, node: NodeKey) -> *const T {
-        let sys = self.inner.borrow();
-        sys.signal_ref(node)
-            .value
-            .downcast_ref::<T>()
-            .map(|v| v as *const T)
-            .expect("Signal type mismatch")
+    pub fn signal_value_ref_idx<T: 'static>(&self, sig_idx: SignalIdx) -> *const T {
+        self.inner.borrow().signals.value_ref_ptr::<T>(sig_idx)
     }
 
-    /// Unique, downcast-checked pointer to a signal's value (write guards).
-    ///
-    /// Same contract as `signal_value_ref`.
+    /// Unique, downcast-checked pointer to a signal's value by `SignalIdx`.
     #[inline]
-    pub fn signal_value_mut<T: 'static>(&self, node: NodeKey) -> *mut T {
-        let mut sys = self.inner.borrow_mut();
-        sys.signal(node)
-            .value
-            .downcast_mut::<T>()
-            .map(|v| v as *mut T)
-            .expect("Signal type mismatch")
+    pub fn signal_value_mut_idx<T: 'static>(&self, sig_idx: SignalIdx) -> *mut T {
+        self.inner.borrow().signals.value_mut_ptr::<T>(sig_idx)
     }
 
     #[inline]
@@ -188,12 +195,12 @@ impl ReactiveRuntime {
 
     #[inline]
     pub fn signal_get<T: 'static + Clone>(&self, node: NodeKey) -> T {
-        self.inner.borrow_mut().signal_get(node)
+        ReactiveSystem::signal_get(&self.inner, node)
     }
 
     #[inline]
     pub fn signal_get_tracked<T: 'static + Clone>(&self, node: NodeKey) -> T {
-        self.inner.borrow_mut().signal_get_tracked(node)
+        ReactiveSystem::signal_get_tracked(&self.inner, node)
     }
 
     #[inline]
@@ -228,10 +235,6 @@ impl ReactiveRuntime {
 
     /// Run `f` on a shared reference to the value, optionally tracking it as a
     /// dependency.
-    ///
-    /// The value is swapped out for a zero-cost empty placeholder so `f` runs
-    /// with no system borrow held and may re-enter the reactive system freely.
-    /// A drop guard restores the value and releases the borrow even if `f` panics.
     #[inline]
     pub fn signal_with<T: 'static, O>(
         &self,
@@ -239,48 +242,7 @@ impl ReactiveRuntime {
         tracked: bool,
         f: impl FnOnce(&T) -> O,
     ) -> O {
-        let taken = {
-            let mut sys = self.inner.borrow_mut();
-            let signal = sys.signal(node);
-            signal.borrow_read_check();
-            let val = std::mem::replace(&mut signal.value, crate::types::SignalStorage::empty());
-            if tracked {
-                sys.signal_track(node);
-            }
-            val
-        };
-
-        struct RestoreGuard<'a> {
-            runtime: &'a ReactiveRuntime,
-            node: NodeKey,
-            taken: Option<crate::types::SignalStorage>,
-        }
-        impl Drop for RestoreGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(taken) = self.taken.take() {
-                    let mut sys = self.runtime.inner.borrow_mut();
-                    if sys.nodes.contains_key(self.node) {
-                        let signal = sys.signal(self.node);
-                        signal.value = taken;
-                        signal.release_read();
-                    }
-                    // else: scope disposed inside f; `taken` frees the value on drop.
-                }
-            }
-        }
-
-        let guard = RestoreGuard {
-            runtime: self,
-            node,
-            taken: Some(taken),
-        };
-        let value_ref = guard
-            .taken
-            .as_ref()
-            .unwrap()
-            .downcast_ref::<T>()
-            .expect("Signal type mismatch");
-        f(value_ref)
+        ReactiveSystem::signal_with(&self.inner, node, tracked, f)
     }
 
     #[inline]
@@ -289,23 +251,25 @@ impl ReactiveRuntime {
     }
 
     #[inline]
-    pub fn signal_borrow_read_check(&self, node: NodeKey) {
-        self.inner.borrow_mut().signal_borrow_read_check(node);
+    pub fn signal_borrow_read_check(&self, node: NodeKey) -> SignalIdx {
+        self.inner.borrow_mut().signal_borrow_read_check(node)
     }
 
     #[inline]
-    pub fn signal_borrow_write_check(&self, node: NodeKey) {
-        self.inner.borrow_mut().signal_borrow_write_check(node);
+    pub fn signal_borrow_write_check(&self, node: NodeKey) -> SignalIdx {
+        self.inner.borrow_mut().signal_borrow_write_check(node)
     }
 
     #[inline]
-    pub fn signal_release_read(&self, node: NodeKey) {
-        self.inner.borrow_mut().signal_release_read(node);
+    pub fn signal_release_read_idx(&self, sig_idx: SignalIdx) {
+        let deferred = self.inner.borrow_mut().release_signal_read_idx(sig_idx);
+        drop(deferred);
     }
 
     #[inline]
-    pub fn signal_release_write(&self, node: NodeKey) {
-        self.inner.borrow_mut().signal_release_write(node);
+    pub fn signal_release_write_idx(&self, sig_idx: SignalIdx) {
+        let deferred = self.inner.borrow_mut().release_signal_write_idx(sig_idx);
+        drop(deferred);
     }
 
     #[inline]
@@ -363,6 +327,35 @@ impl ReactiveRuntime {
         let mut sys = self.inner.borrow_mut();
         let current = sys.current_scope.get();
         sys.cleanups.entry(current).or_default().push(Box::new(f));
+    }
+
+    #[inline]
+    pub(crate) fn register_scoped_cancel(&self, scope: NodeKey, state: Rc<CancelState>) -> u64 {
+        let mut sys = self.inner.borrow_mut();
+        let Some(idx) = sys.nodes.resolve(scope) else {
+            state.cancel();
+            return 0;
+        };
+        let id = sys.next_cancel_id;
+        sys.next_cancel_id = sys.next_cancel_id.wrapping_add(1).max(1);
+        sys.scoped_cancels.entry(idx).or_default().insert(id, state);
+        id
+    }
+
+    #[inline]
+    pub(crate) fn unregister_scoped_cancel(&self, scope: NodeKey, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let mut sys = self.inner.borrow_mut();
+        if let Some(idx) = sys.nodes.resolve(scope) {
+            if let Some(map) = sys.scoped_cancels.get_mut(&idx) {
+                map.remove(&id);
+                if map.is_empty() {
+                    sys.scoped_cancels.remove(&idx);
+                }
+            }
+        }
     }
 }
 

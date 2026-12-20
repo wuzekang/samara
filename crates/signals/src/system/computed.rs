@@ -4,6 +4,22 @@ use crate::types::{
     ComputedNodeInner, ComputedOps, MemoNodeInner, NodeIdx, NodeInner, NodeKey, ReactiveFlags,
 };
 
+/// RAII pin that releases a shared `Computed` read borrow on drop (including
+/// unwind), falling back to a cold drop path only if disposed while borrowed.
+struct ComputedReadPin<'a> {
+    this: &'a ReactiveSystemRef<super::ReactiveSystem>,
+    node: NodeKey,
+}
+
+impl Drop for ComputedReadPin<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.this.borrow_mut().computed_release_read_fast(self.node) {
+            super::ReactiveSystem::drop_deferred_computed(self.this, self.node);
+        }
+    }
+}
+
 impl super::ReactiveSystem {
     /// Create a new memo node (with equality check)
     pub fn computed_memo<F, T>(&mut self, getter: F, caller: Location) -> NodeKey
@@ -71,32 +87,40 @@ impl super::ReactiveSystem {
     /// Invariant: must run before reading the value via `value_ptr()`, which
     /// panics on a never-evaluated node.
     pub fn computed_ensure_fresh(this: &ReactiveSystemRef<Self>, node: NodeKey) {
-        let (idx, flags, deps, subs) = {
+        let (idx, flags, deps) = {
             let sys = this.borrow();
             let idx = sys
                 .nodes
                 .resolve(node)
                 .expect("Computed accessed after cleanup");
             let hot = *sys.nodes.hot(idx);
-            (idx, hot.flags, hot.deps, hot.subs)
+            (idx, hot.flags, hot.deps)
         };
 
         // Check if dirty or pending
         if flags.contains(ReactiveFlags::DIRTY)
             || (flags.contains(ReactiveFlags::PENDING)
-                && (Self::check_dirty(this, deps.unwrap(), idx)
+                && (deps.is_some_and(|d| Self::check_dirty(this, d, idx))
                     || {
-                        this.borrow_mut()
-                            .nodes
-                            .hot_mut(idx)
-                            .flags
-                            .remove(ReactiveFlags::PENDING);
+                        let mut sys = this.borrow_mut();
+                        if let Some(idx) = sys.nodes.resolve(node) {
+                            sys.nodes
+                                .hot_mut(idx)
+                                .flags
+                                .remove(ReactiveFlags::PENDING);
+                        }
                         false
                     }))
         {
+            let Some(idx) = this.borrow().nodes.resolve(node) else {
+                return;
+            };
             if Self::update_computed(this, idx) {
-                if let Some(subs) = subs {
-                    this.borrow_mut().shallow_propagate(subs);
+                let mut sys = this.borrow_mut();
+                if let Some(idx) = sys.nodes.resolve(node) {
+                    if let Some(subs) = sys.nodes.hot(idx).subs {
+                        sys.shallow_propagate(subs);
+                    }
                 }
             }
         } else if flags.is_empty() {
@@ -104,15 +128,110 @@ impl super::ReactiveSystem {
         }
     }
 
-    /// Get a computed value (cloned, with tracking)
+    /// Acquire a read borrow on a live computed node.
+    #[inline]
+    pub fn computed_acquire_read(&mut self, node: NodeKey) {
+        let idx = self
+            .nodes
+            .resolve(node)
+            .expect("Computed accessed after cleanup");
+        if !matches!(self.nodes.inner(idx), NodeInner::Computed(_)) {
+            panic!("Node is not a Computed");
+        }
+        let hot = self.nodes.hot_mut(idx);
+        hot.read_borrows = hot
+            .read_borrows
+            .checked_add(1)
+            .expect("Computed read borrow count overflow");
+    }
+
+    /// Fast path for releasing a computed read borrow: decrements `read_borrows`
+    /// in place when the node is still alive (99.99% of calls), returning `true`
+    /// only when the node was disposed while borrowed so the cold path can free
+    /// any deferred `Box<dyn ComputedOps>`.
+    #[inline(always)]
+    pub fn computed_release_read_fast(&mut self, node: NodeKey) -> bool {
+        if let Some(idx) = self.nodes.resolve(node) {
+            let hot = self.nodes.hot_mut(idx);
+            debug_assert!(hot.read_borrows > 0, "Computed read borrow underflow");
+            hot.read_borrows -= 1;
+            false
+        } else {
+            true
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn drop_deferred_computed(this: &ReactiveSystemRef<Self>, node: NodeKey) {
+        let deferred = {
+            let mut sys = this.borrow_mut();
+            if let Some((count, _)) = sys.deferred_computed_drops.get_mut(&node) {
+                *count -= 1;
+                if *count == 0 {
+                    sys.deferred_computed_drops.remove(&node).map(|(_, b)| b)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        drop(deferred);
+    }
+
+    /// Release a read borrow on a computed node, returning any deferred
+    /// `Box<dyn ComputedOps>` whose owning scope was disposed while borrowed.
+    #[inline]
+    pub fn computed_release_read(
+        &mut self,
+        node: NodeKey,
+    ) -> Option<Box<dyn crate::types::ComputedOps>> {
+        if !self.computed_release_read_fast(node) {
+            return None;
+        }
+        if !self.deferred_computed_drops.is_empty() {
+            if let Some((count, _)) = self.deferred_computed_drops.get_mut(&node) {
+                *count -= 1;
+                if *count == 0 {
+                    return self.deferred_computed_drops.remove(&node).map(|(_, b)| b);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a live `Computed`'s cached value pointer.
+    ///
+    /// Note: any reference `&T` already obtained from `ComputedRef::deref`
+    /// *before* scope disposal remains valid via `deferred_computed_drops`
+    /// until the guard drops, while a *new* deref after disposal panics.
+    #[inline]
+    pub fn computed_value_ptr<T: 'static>(&self, node: NodeKey) -> *const T {
+        let idx = self
+            .nodes
+            .resolve(node)
+            .expect("Computed accessed after cleanup");
+        let (ptr, ty) = match self.nodes.inner(idx) {
+            NodeInner::Computed(inner) => inner.value_ptr(),
+            _ => panic!("Node is not a Computed"),
+        };
+        assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
+        ptr as *const T
+    }
+
+    /// Get a computed value (cloned, with tracking). Runs `T::clone()` outside
+    /// any `ReactiveSystem` borrow while holding a `read_borrows` pin so
+    /// re-entrant or panicking `Clone` impls cannot alias or UAF.
     #[inline]
     pub fn computed_get<T>(this: &ReactiveSystemRef<Self>, node: NodeKey) -> T
     where
         T: Clone + 'static,
     {
-        // Fast path: when the computed is already clean (neither dirty, pending,
-        // nor uninitialized), validate, read, and link in a single lookup + borrow.
-        {
+        // Fast path: when already clean, link first, then pin `read_borrows`
+        // immediately around `(*ptr).clone()` so LLVM can fold away the pin
+        // for trivial `Copy`/`Clone` types like `i32`.
+        let fast_ptr = {
             let mut sys = this.borrow_mut();
             let idx = sys
                 .nodes
@@ -121,50 +240,41 @@ impl super::ReactiveSystem {
             let flags = sys.nodes.hot(idx).flags;
             if !flags.intersects(ReactiveFlags::DIRTY | ReactiveFlags::PENDING) && !flags.is_empty()
             {
-                let value = match sys.nodes.inner(idx) {
-                    NodeInner::Computed(inner) => {
-                        let (ptr, ty) = inner.value_ptr();
-                        assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
-                        unsafe { (*(ptr as *const T)).clone() }
-                    }
-                    _ => panic!("Node is not a Computed"),
-                };
                 sys.link_active_sub(idx);
-                return value;
+                Some(sys.computed_pin_ptr::<T>(idx))
+            } else {
+                None
             }
+        };
+        if let Some(ptr) = fast_ptr {
+            let _pin = ComputedReadPin { this, node };
+            return unsafe { (*ptr).clone() };
         }
 
         Self::computed_ensure_fresh(this, node);
 
-        // Value read + subscriber link under ONE system borrow. The link runs
-        // after the read: no user code sits between, and the liveness expect
-        // gates it — linking a node whose scope was disposed inside
-        // ensure_fresh's getters would write into a removed slot.
-        let mut sys = this.borrow_mut();
-        let idx = sys
-            .nodes
-            .resolve(node)
-            .expect("Computed accessed after cleanup");
-        let value = match sys.nodes.inner(idx) {
-            NodeInner::Computed(inner) => {
-                let (ptr, ty) = inner.value_ptr();
-                assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
-                unsafe { (*(ptr as *const T)).clone() }
-            }
-            _ => panic!("Node is not a Computed"),
+        let ptr = {
+            let mut sys = this.borrow_mut();
+            let idx = sys
+                .nodes
+                .resolve(node)
+                .expect("Computed accessed after cleanup");
+            sys.link_active_sub(idx);
+            sys.computed_pin_ptr::<T>(idx)
         };
-        sys.link_active_sub(idx);
-        value
+        let _pin = ComputedReadPin { this, node };
+        unsafe { (*ptr).clone() }
     }
 
-    /// Get a computed value (cloned, without tracking)
+    /// Get a computed value (cloned, without tracking). Runs `T::clone()`
+    /// outside any `ReactiveSystem` borrow.
     #[inline]
     pub fn computed_get_untracked<T>(this: &ReactiveSystemRef<Self>, node: NodeKey) -> T
     where
         T: Clone + 'static,
     {
-        {
-            let sys = this.borrow();
+        let fast_ptr = {
+            let mut sys = this.borrow_mut();
             let idx = sys
                 .nodes
                 .resolve(node)
@@ -172,37 +282,33 @@ impl super::ReactiveSystem {
             let flags = sys.nodes.hot(idx).flags;
             if !flags.intersects(ReactiveFlags::DIRTY | ReactiveFlags::PENDING) && !flags.is_empty()
             {
-                return match sys.nodes.inner(idx) {
-                    NodeInner::Computed(inner) => {
-                        let (ptr, ty) = inner.value_ptr();
-                        assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
-                        unsafe { (*(ptr as *const T)).clone() }
-                    }
-                    _ => panic!("Node is not a Computed"),
-                };
+                Some(sys.computed_pin_ptr::<T>(idx))
+            } else {
+                None
             }
+        };
+        if let Some(ptr) = fast_ptr {
+            let _pin = ComputedReadPin { this, node };
+            return unsafe { (*ptr).clone() };
         }
 
         Self::computed_ensure_fresh(this, node);
 
-        let sys = this.borrow();
-        let idx = sys
-            .nodes
-            .resolve(node)
-            .expect("Computed accessed after cleanup");
-        match sys.nodes.inner(idx) {
-            NodeInner::Computed(inner) => {
-                let (ptr, ty) = inner.value_ptr();
-                assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
-                unsafe { (*(ptr as *const T)).clone() }
-            }
-            _ => panic!("Node is not a Computed"),
-        }
+        let ptr = {
+            let mut sys = this.borrow_mut();
+            let idx = sys
+                .nodes
+                .resolve(node)
+                .expect("Computed accessed after cleanup");
+            sys.computed_pin_ptr::<T>(idx)
+        };
+        let _pin = ComputedReadPin { this, node };
+        unsafe { (*ptr).clone() }
     }
 
-    /// Run `f` on a shared reference to the computed's cached value, swapping
-    /// out its inner box so `f` runs with no system borrow held (re-entrant and
-    /// panic-safe).
+    /// Run `f` on a shared reference to the computed's cached value while
+    /// pinning `read_borrows` (no swap needed, so nested `with` / `get` and
+    /// `ComputedRef` coexist cleanly and scope disposal defers dropping `T`).
     #[inline]
     pub fn computed_with<T: 'static, O>(
         this: &ReactiveSystemRef<Self>,
@@ -212,7 +318,7 @@ impl super::ReactiveSystem {
     ) -> O {
         Self::computed_ensure_fresh(this, node);
 
-        let taken = {
+        let ptr = {
             let mut sys = this.borrow_mut();
             let idx = sys
                 .nodes
@@ -221,35 +327,25 @@ impl super::ReactiveSystem {
             if tracked {
                 sys.link_active_sub(idx);
             }
-            sys.nodes
-                .take_computed(idx)
-                .expect("Node is not a Computed")
+            sys.computed_pin_ptr::<T>(idx)
         };
 
-        struct RestoreGuard<'a> {
-            this: &'a ReactiveSystemRef<super::ReactiveSystem>,
-            node: NodeKey,
-            taken: Option<Box<dyn ComputedOps>>,
-        }
-        impl Drop for RestoreGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(taken) = self.taken.take() {
-                    let mut sys = self.this.borrow_mut();
-                    if let Some(idx) = sys.nodes.resolve(self.node) {
-                        *sys.nodes.inner_mut(idx) = NodeInner::Computed(taken);
-                    }
-                    // else: disposed inside f; `taken` frees on drop.
-                }
+        let _pin = ComputedReadPin { this, node };
+        f(unsafe { &*ptr })
+    }
+
+    /// Type-check a live computed node, extract `*const T`, and increment `read_borrows`.
+    #[inline(always)]
+    fn computed_pin_ptr<T: 'static>(&mut self, idx: NodeIdx) -> *const T {
+        let ptr = match self.nodes.inner(idx) {
+            NodeInner::Computed(inner) => {
+                let (ptr, ty) = inner.value_ptr();
+                assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
+                ptr as *const T
             }
-        }
-
-        let guard = RestoreGuard {
-            this,
-            node,
-            taken: Some(taken),
+            _ => panic!("Node is not a Computed"),
         };
-        let (ptr, ty) = guard.taken.as_ref().unwrap().value_ptr();
-        assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
-        f(unsafe { &*(ptr as *const T) })
+        self.nodes.hot_mut(idx).read_borrows += 1;
+        ptr
     }
 }

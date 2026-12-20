@@ -1,6 +1,6 @@
 use crate::Readable;
 use crate::runtime::REACTIVE_SYSTEM;
-use crate::types::{Local, Location, NodeKey, caller};
+use crate::types::{Local, Location, NodeKey, SignalIdx, caller};
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::{AddAssign, Deref, DerefMut};
@@ -69,9 +69,12 @@ impl<T: 'static> Signal<T> {
     }
 
     /// Whether this signal's node is still alive (not disposed with its
-    /// owning scope).
+    /// owning scope). Returns `false` if the thread-local runtime is already
+    /// being torn down.
     pub fn exists(&self) -> bool {
-        REACTIVE_SYSTEM.with(|ctx| ctx.node_exists(self.node))
+        REACTIVE_SYSTEM
+            .try_with(|ctx| ctx.node_exists(self.node))
+            .unwrap_or(false)
     }
 
     #[inline]
@@ -100,16 +103,7 @@ impl<T: 'static> Signal<T> {
     }
 
     pub fn peek(&self) -> SignalReadGuard<'_, T> {
-        let node = self.node;
-        REACTIVE_SYSTEM.with(|ctx| {
-            // Check borrow but don't track dependencies
-            ctx.signal_borrow_read_check(node);
-        });
-        SignalReadGuard {
-            node,
-            _marker: PhantomData,
-            _local: PhantomData,
-        }
+        SignalReadGuard::new_untracked(self.node)
     }
 
     pub fn read(&self) -> SignalReadGuard<'_, T> {
@@ -181,17 +175,17 @@ impl Signal<bool> {
 
 pub struct SignalWriteGuard<'a, T> {
     node: NodeKey,
+    sig_idx: SignalIdx,
     _marker: PhantomData<&'a mut T>,
     _local: Local,
 }
 
 impl<T> SignalWriteGuard<'_, T> {
     pub fn new(node: NodeKey) -> Self {
-        REACTIVE_SYSTEM.with(|ctx| {
-            ctx.signal_borrow_write_check(node);
-        });
+        let sig_idx = REACTIVE_SYSTEM.with(|ctx| ctx.signal_borrow_write_check(node));
         Self {
             node,
+            sig_idx,
             _marker: PhantomData,
             _local: PhantomData,
         }
@@ -200,15 +194,13 @@ impl<T> SignalWriteGuard<'_, T> {
 
 impl<T> Drop for SignalWriteGuard<'_, T> {
     fn drop(&mut self) {
-        REACTIVE_SYSTEM.with(move |ctx| {
-            // The scope may have been disposed while this guard was alive;
-            // the node and its borrow state are gone, nothing to release.
-            if !ctx.node_exists(self.node) {
-                return;
+        let _ = REACTIVE_SYSTEM.try_with(move |ctx| {
+            // Always release the write borrow (and drop any deferred SignalNode
+            // if the owning scope was disposed while this guard was alive).
+            ctx.signal_release_write_idx(self.sig_idx);
+            if ctx.node_exists(self.node) {
+                ctx.signal_notify(self.node);
             }
-            // Release borrow first, then notify subscribers
-            ctx.signal_release_write(self.node);
-            ctx.signal_notify(self.node);
         });
     }
 }
@@ -217,35 +209,45 @@ impl<T: 'static> Deref for SignalWriteGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        let value = REACTIVE_SYSTEM.with(|ctx| ctx.signal_value_ref::<T>(self.node));
+        let value = REACTIVE_SYSTEM.with(|ctx| {
+            if !ctx.node_exists(self.node) {
+                panic!("Signal accessed after cleanup");
+            }
+            ctx.signal_value_ref_idx::<T>(self.sig_idx)
+        });
         unsafe { &*value }
     }
 }
 
 impl<T: 'static> DerefMut for SignalWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        let value = REACTIVE_SYSTEM.with(|ctx| ctx.signal_value_mut::<T>(self.node));
+        let value = REACTIVE_SYSTEM.with(|ctx| {
+            if !ctx.node_exists(self.node) {
+                panic!("Signal accessed after cleanup");
+            }
+            ctx.signal_value_mut_idx::<T>(self.sig_idx)
+        });
         unsafe { &mut *value }
     }
 }
 
 pub struct SignalReadGuard<'a, T> {
     node: NodeKey,
+    sig_idx: SignalIdx,
     _marker: PhantomData<&'a T>,
     _local: Local,
 }
 
 impl<T> SignalReadGuard<'_, T> {
     pub fn new(node: NodeKey) -> Self {
-        REACTIVE_SYSTEM.with(|ctx| {
-            // Check borrow state
-            ctx.signal_borrow_read_check(node);
-
-            // Track dependencies
+        let sig_idx = REACTIVE_SYSTEM.with(|ctx| {
+            let sig_idx = ctx.signal_borrow_read_check(node);
             ctx.signal_track(node);
+            sig_idx
         });
         Self {
             node,
+            sig_idx,
             _marker: PhantomData,
             _local: PhantomData,
         }
@@ -255,11 +257,10 @@ impl<T> SignalReadGuard<'_, T> {
     /// [`Signal::peek`]. Reads through the returned guard do not subscribe
     /// the current effect to this signal.
     pub fn new_untracked(node: NodeKey) -> Self {
-        REACTIVE_SYSTEM.with(|ctx| {
-            ctx.signal_borrow_read_check(node);
-        });
+        let sig_idx = REACTIVE_SYSTEM.with(|ctx| ctx.signal_borrow_read_check(node));
         Self {
             node,
+            sig_idx,
             _marker: PhantomData,
             _local: PhantomData,
         }
@@ -268,12 +269,8 @@ impl<T> SignalReadGuard<'_, T> {
 
 impl<T> Drop for SignalReadGuard<'_, T> {
     fn drop(&mut self) {
-        REACTIVE_SYSTEM.with(move |ctx| {
-            // The scope may have been disposed while this guard was alive.
-            if !ctx.node_exists(self.node) {
-                return;
-            }
-            ctx.signal_release_read(self.node);
+        let _ = REACTIVE_SYSTEM.try_with(move |ctx| {
+            ctx.signal_release_read_idx(self.sig_idx);
         });
     }
 }
@@ -282,7 +279,12 @@ impl<T: 'static> Deref for SignalReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        let value = REACTIVE_SYSTEM.with(|ctx| ctx.signal_value_ref::<T>(self.node));
+        let value = REACTIVE_SYSTEM.with(|ctx| {
+            if !ctx.node_exists(self.node) {
+                panic!("Signal accessed after cleanup");
+            }
+            ctx.signal_value_ref_idx::<T>(self.sig_idx)
+        });
         unsafe { &*value }
     }
 }

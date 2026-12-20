@@ -6,9 +6,9 @@ use std::task::{Context, Poll, Waker};
 
 use crate::runtime::REACTIVE_SYSTEM;
 use crate::types::NodeKey;
-use crate::{Scope, Signal, batch, current_scope, effect, on_cleanup, signal};
+use crate::{Scope, Signal, batch, current_scope, effect, signal, untrack};
 
-struct CancelState {
+pub(crate) struct CancelState {
     cancelled: Cell<bool>,
     waker: RefCell<Option<Waker>>,
 }
@@ -21,7 +21,7 @@ impl CancelState {
         })
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.cancelled.set(true);
         if let Some(waker) = self.waker.borrow_mut().take() {
             waker.wake();
@@ -60,7 +60,7 @@ impl Drop for PollContextGuard {
     fn drop(&mut self) {
         REACTIVE_SYSTEM.with(|ctx| {
             ctx.set_current_scope(self.prev_scope);
-            ctx.restore_acative_sub(self.prev_sub);
+            ctx.restore_active_sub(self.prev_sub);
         });
     }
 }
@@ -79,6 +79,7 @@ impl Drop for PollContextGuard {
 /// `wasm_bindgen_futures::spawn_local`, custom event loops, etc.).
 pub struct ScopedFuture<F> {
     scope: Scope,
+    cancel_id: u64,
     cancel: Rc<CancelState>,
     future: Option<Pin<Box<F>>>,
 }
@@ -92,16 +93,32 @@ impl<F> ScopedFuture<F> {
     {
         let scope = current_scope();
         let cancel = CancelState::new();
-        let cancel_on_cleanup = cancel.clone();
-        on_cleanup(move || {
-            cancel_on_cleanup.cancel();
+        let cancel_id = REACTIVE_SYSTEM.with(|ctx| {
+            ctx.register_scoped_cancel(scope.key(), cancel.clone())
         });
 
         Self {
             scope,
+            cancel_id,
             cancel,
             future: Some(Box::pin(future)),
         }
+    }
+
+    fn unregister(&mut self) {
+        if self.cancel_id != 0 {
+            let id = self.cancel_id;
+            self.cancel_id = 0;
+            let _ = REACTIVE_SYSTEM.try_with(|ctx| {
+                ctx.unregister_scoped_cancel(self.scope.key(), id);
+            });
+        }
+    }
+}
+
+impl<F> Drop for ScopedFuture<F> {
+    fn drop(&mut self) {
+        self.unregister();
     }
 }
 
@@ -115,6 +132,7 @@ impl<F: Future> Future for ScopedFuture<F> {
         {
             this.future = None;
             this.cancel.waker.borrow_mut().take();
+            this.unregister();
             return Poll::Ready(None);
         }
 
@@ -131,6 +149,7 @@ impl<F: Future> Future for ScopedFuture<F> {
             Poll::Ready(output) => {
                 this.future = None;
                 this.cancel.waker.borrow_mut().take();
+                this.unregister();
                 // If polling the future triggered cancellation (e.g. disposed
                 // its own scope or re-ran its enclosing effect) before
                 // returning `Ready`, discard the stale output.
@@ -145,6 +164,7 @@ impl<F: Future> Future for ScopedFuture<F> {
                 if this.cancel.cancelled.get() {
                     this.future = None;
                     this.cancel.waker.borrow_mut().take();
+                    this.unregister();
                     Poll::Ready(None)
                 } else {
                     Poll::Pending
@@ -261,7 +281,7 @@ where
                 }
             }),
         };
-        spawner(task);
+        untrack(|| spawner(task));
     });
 
     Resource { value, loading }

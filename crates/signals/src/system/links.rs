@@ -3,24 +3,22 @@ use crate::types::{Link, LinkKey, NodeIdx};
 impl super::ReactiveSystem {
     /// Remove all dependency links from a subscriber
     pub fn purge_deps(&mut self, sub: NodeIdx, purge_tail: bool) {
-        if !self.nodes.is_alive(sub) {
-            return;
-        }
-        let hot = *self.nodes.hot(sub);
-
-        // If purge_tail is true, start from deps (purge tail)
-        // Otherwise, start from deps_tail.next_dep (skips tail, original behavior)
-        let mut current = if purge_tail {
-            hot.deps
-        } else {
-            hot.deps_tail
-                .and_then(|tail| self.links.get(tail))
-                .map(|l| l.next_dep)
-                .unwrap_or(hot.deps)
-        };
-
-        while let Some(dep_key) = current {
-            current = self.links[dep_key].next_dep;
+        loop {
+            if !self.nodes.is_alive(sub) {
+                return;
+            }
+            let hot = *self.nodes.hot(sub);
+            let next = if purge_tail {
+                hot.deps
+            } else {
+                hot.deps_tail
+                    .and_then(|tail| self.links.get(tail))
+                    .map(|l| l.next_dep)
+                    .unwrap_or(hot.deps)
+            };
+            let Some(dep_key) = next else {
+                break;
+            };
             self.unlink(dep_key);
         }
     }
@@ -28,9 +26,10 @@ impl super::ReactiveSystem {
     /// Remove all subscriber links from a dependency
     #[inline]
     pub fn purge_subs(&mut self, dep: NodeIdx) {
-        let mut current = self.nodes.hot(dep).subs;
-        while let Some(sub_key) = current {
-            current = self.links[sub_key].next_sub;
+        while self.nodes.is_alive(dep) {
+            let Some(sub_key) = self.nodes.hot(dep).subs else {
+                break;
+            };
             self.unlink(sub_key);
         }
     }
@@ -109,10 +108,17 @@ impl super::ReactiveSystem {
         };
         let dep = dep.unwrap();
 
-        // Update dep list in subscriber node
+        // Update dep list in subscriber node.
+        // Note: during an active effect/computed run, `deps_tail` may sit in
+        // the middle of the dep list (`next_dep.is_some()`). Update `deps_tail`
+        // if and only if it pointed to the link being removed — otherwise it
+        // would either dangle (when `link == deps_tail` and `next_dep.is_some()`)
+        // or skip unvisited intermediate links (when `next_dep.is_none()` and
+        // `link != deps_tail`).
         if let Some(next_dep) = next_dep {
             links[next_dep].prev_dep = prev_dep;
-        } else {
+        }
+        if nodes.hot(sub).deps_tail == Some(link) {
             nodes.hot_mut(sub).deps_tail = prev_dep;
         }
 

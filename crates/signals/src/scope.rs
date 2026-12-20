@@ -143,21 +143,24 @@ where
     let parent_scope = current_scope();
 
     move |t| {
-        REACTIVE_SYSTEM.with(|ctx| {
-            // Create child scope node with the CAPTURED parent
+        let (scope_node, prev_scope) = REACTIVE_SYSTEM.with(|ctx| {
             let scope_node = ctx.new_child_scope(parent_scope.node, caller);
-
-            // Set as current scope
             let prev_scope = ctx.current_scope();
             ctx.set_current_scope(scope_node);
+            (scope_node, prev_scope)
+        });
 
-            // Execute function
-            let result = f(t);
+        struct RestoreScope(NodeKey);
+        impl Drop for RestoreScope {
+            fn drop(&mut self) {
+                REACTIVE_SYSTEM.with(|ctx| {
+                    ctx.set_current_scope(self.0);
+                });
+            }
+        }
 
-            // Restore previous scope
-            ctx.set_current_scope(prev_scope);
-
-            (result, Scope::new(scope_node))
-        })
+        let _guard = RestoreScope(prev_scope);
+        let result = f(t);
+        (result, Scope::new(scope_node))
     }
 }

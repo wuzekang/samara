@@ -233,14 +233,18 @@ impl Drop for SignalStorage {
     }
 }
 
-/// Compact borrow state for runtime borrow checking (4 bytes instead of 16).
-/// `0` = unused, `> 0` = active read count, `-1` = active write guard.
+/// Compact borrow state for runtime borrow checking (4 bytes).
+/// - bit 31 (`PENDING_REMOVE`): node disposed while borrowed; last borrower frees the slot
+/// - bit 30 (`WRITING`): active exclusive write borrow
+/// - bits 0..30 (`READ_MASK`): active shared read borrow count
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BorrowState(i32);
+pub struct BorrowState(u32);
 
 impl BorrowState {
     pub const UNUSED: Self = Self(0);
-    const WRITING: Self = Self(-1);
+    const PENDING_REMOVE: u32 = 1 << 31;
+    const WRITING: u32 = 1 << 30;
+    const READ_MASK: u32 = !(Self::PENDING_REMOVE | Self::WRITING);
 }
 
 pub struct SignalNode {
@@ -249,13 +253,15 @@ pub struct SignalNode {
 }
 
 impl SignalNode {
-    /// Check if a read borrow is allowed, panic if not
+    /// Check if a read borrow is allowed, panic if not.
     #[inline]
     pub fn borrow_read_check(&self) {
         let state = self.borrow_state.get().0;
-        if state < 0 {
+        if (state & BorrowState::WRITING) != 0 {
             panic!("Cannot borrow signal as readable while already borrowed as writable");
         }
+        let reads = state & BorrowState::READ_MASK;
+        debug_assert!(reads < BorrowState::READ_MASK, "read borrow count overflow");
         self.borrow_state.set(BorrowState(state + 1));
     }
 
@@ -264,44 +270,61 @@ impl SignalNode {
     #[inline]
     pub fn check_unborrowed_for_write(&self) {
         let state = self.borrow_state.get().0;
-        if state > 0 {
+        if (state & BorrowState::READ_MASK) != 0 {
             panic!("Cannot borrow signal as writable while already borrowed as readable");
         }
-        if state < 0 {
+        if (state & BorrowState::WRITING) != 0 {
             panic!("Cannot have multiple write guards to the same signal");
         }
     }
 
-    /// Check if a write borrow is allowed, panic if not
+    /// Check if a write borrow is allowed, panic if not.
     #[inline]
     pub fn borrow_write_check(&self) {
+        self.check_unborrowed_for_write();
         let state = self.borrow_state.get().0;
-        if state > 0 {
-            panic!("Cannot borrow signal as writable while already borrowed as readable");
-        }
-        if state < 0 {
-            panic!("Cannot have multiple write guards to the same signal");
-        }
-        self.borrow_state.set(BorrowState::WRITING);
+        self.borrow_state.set(BorrowState(state | BorrowState::WRITING));
     }
 
-    /// Release a read borrow
+    /// Release a read borrow. Returns `true` if the signal was disposed while
+    /// borrowed and this was the final borrow (caller must free the arena slot).
     #[inline]
-    pub fn release_read(&self) {
+    pub fn release_read(&self) -> bool {
         let state = self.borrow_state.get().0;
-        if state <= 0 {
+        if (state & BorrowState::READ_MASK) == 0 {
             panic!("Invalid borrow state during read release");
         }
-        self.borrow_state.set(BorrowState(state - 1));
+        let next = state - 1;
+        self.borrow_state.set(BorrowState(next));
+        next == BorrowState::PENDING_REMOVE
     }
 
-    /// Release a write borrow
+    /// Release a write borrow. Returns `true` if the signal was disposed while
+    /// borrowed and this was the final borrow (caller must free the arena slot).
     #[inline]
-    pub fn release_write(&self) {
-        if self.borrow_state.get() != BorrowState::WRITING {
+    pub fn release_write(&self) -> bool {
+        let state = self.borrow_state.get().0;
+        if (state & BorrowState::WRITING) == 0 {
             panic!("Invalid borrow state during write release");
         }
-        self.borrow_state.set(BorrowState::UNUSED);
+        let next = state & !BorrowState::WRITING;
+        self.borrow_state.set(BorrowState(next));
+        next == BorrowState::PENDING_REMOVE
+    }
+
+    /// Called when the owning node is disposed. If any borrow is currently
+    /// active, marks `PENDING_REMOVE` and returns `true` (deferring slot
+    /// deallocation until the last borrower drops); otherwise returns `false`.
+    #[inline]
+    pub fn mark_pending_remove_if_borrowed(&self) -> bool {
+        let state = self.borrow_state.get().0;
+        if (state & (BorrowState::WRITING | BorrowState::READ_MASK)) != 0 {
+            self.borrow_state
+                .set(BorrowState(state | BorrowState::PENDING_REMOVE));
+            true
+        } else {
+            false
+        }
     }
 }
 

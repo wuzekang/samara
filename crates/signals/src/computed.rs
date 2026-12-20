@@ -1,7 +1,7 @@
 use crate::{
     NodeKey, Readable,
     runtime::REACTIVE_SYSTEM,
-    types::{Local, Location, NodeInner, caller},
+    types::{Local, Location, caller},
 };
 use std::{marker::PhantomData, ops::Deref};
 
@@ -56,9 +56,12 @@ impl<T: 'static> Computed<T> {
     }
 
     /// Whether this computed's node is still alive (not disposed with its
-    /// owning scope).
+    /// owning scope). Returns `false` if the thread-local runtime is already
+    /// being torn down.
     pub fn exists(&self) -> bool {
-        REACTIVE_SYSTEM.with(|ctx| ctx.node_exists(self.node))
+        REACTIVE_SYSTEM
+            .try_with(|ctx| ctx.node_exists(self.node))
+            .unwrap_or(false)
     }
 
     /// Location where this computed was created (`#[track_caller]`).
@@ -196,6 +199,7 @@ pub struct ComputedRef<'a, T> {
 
 impl<T> ComputedRef<'_, T> {
     pub fn new(node: NodeKey) -> Self {
+        REACTIVE_SYSTEM.with(|ctx| ctx.computed_acquire_read(node));
         Self {
             node,
             _marker: PhantomData,
@@ -204,24 +208,17 @@ impl<T> ComputedRef<'_, T> {
     }
 }
 
+impl<T> Drop for ComputedRef<'_, T> {
+    fn drop(&mut self) {
+        let _ = REACTIVE_SYSTEM.try_with(|ctx| ctx.computed_release_read(self.node));
+    }
+}
+
 impl<T: 'static> Deref for ComputedRef<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        let value = REACTIVE_SYSTEM.with(|ctx| {
-            let sys = ctx.inner.borrow();
-            let idx = sys
-                .nodes
-                .resolve(self.node)
-                .expect("Computed accessed after cleanup");
-            if let NodeInner::Computed(inner) = sys.nodes.inner(idx) {
-                let (ptr, ty) = inner.value_ptr();
-                assert_eq!(ty, std::any::TypeId::of::<T>(), "Computed type mismatch");
-                ptr as *const T
-            } else {
-                panic!("Node is not a Computed");
-            }
-        });
+        let value = REACTIVE_SYSTEM.with(|ctx| ctx.computed_value_ptr::<T>(self.node));
         unsafe { &*value }
     }
 }

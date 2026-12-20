@@ -1,8 +1,9 @@
+use crate::future::CancelState;
 use crate::types::{
-    LinkArena, LinkKey, NodeIdx, NodeInner, NodeKey, NodeStore, ReactiveFlags, RefCell,
-    SignalArena, caller,
+    ComputedOps, LinkArena, LinkKey, NodeIdx, NodeInner, NodeKey, NodeStore, ReactiveFlags,
+    RefCell, SignalArena, SignalNode, caller,
 };
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{any::Any, any::TypeId, cell::Cell, collections::HashMap, rc::Rc};
 
 mod batching;
 mod computed;
@@ -12,6 +13,17 @@ mod lifecycle;
 mod links;
 mod propagation;
 mod signal;
+
+/// Values removed from the reactive graph during disposal that may contain user
+/// `Drop` implementations and must therefore be dropped *after* releasing the
+/// `ReactiveSystem` borrow.
+#[derive(Default)]
+pub struct DropBag {
+    pub inners: Vec<NodeInner>,
+    pub signals: Vec<SignalNode>,
+    pub contexts: Vec<HashMap<TypeId, Rc<dyn Any>>>,
+    pub cleanups: Vec<Vec<Box<dyn FnOnce()>>>,
+}
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ReactiveSystem {
@@ -24,6 +36,8 @@ pub struct ReactiveSystem {
     pub queued: Vec<NodeKey>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub stack: Vec<LinkKey>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub check_stack: Vec<LinkKey>,
     pub root: NodeIdx,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub active_sub: Cell<Option<NodeIdx>>,
@@ -36,7 +50,17 @@ pub struct ReactiveSystem {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub cleanups: HashMap<NodeIdx, Vec<Box<dyn FnOnce()>>>,
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub contexts: HashMap<NodeIdx, HashMap<std::any::TypeId, Rc<dyn std::any::Any>>>,
+    pub contexts: HashMap<NodeIdx, HashMap<TypeId, Rc<dyn Any>>>,
+    /// `Computed` boxes whose owning scope was disposed while a `ComputedRef`
+    /// or `computed_get` clone was active; dropped when `read_borrows` hits 0.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub deferred_computed_drops: HashMap<NodeKey, (u16, Box<dyn ComputedOps>)>,
+    /// Removable cancellation hooks for `ScopedFuture`s so short-lived futures
+    /// in long-lived scopes never leak entries on completion/drop.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub next_cancel_id: u64,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub scoped_cancels: HashMap<NodeIdx, HashMap<u64, Rc<CancelState>>>,
 }
 
 impl ReactiveSystem {
@@ -56,6 +80,7 @@ impl ReactiveSystem {
             queued_length: 0,
             queued: Vec::new(),
             stack: Vec::new(),
+            check_stack: Vec::new(),
             root,
             active_sub: Cell::new(None),
             current_scope: Cell::new(root),
@@ -64,6 +89,9 @@ impl ReactiveSystem {
             signals: SignalArena::default(),
             cleanups: HashMap::new(),
             contexts: HashMap::new(),
+            deferred_computed_drops: HashMap::new(),
+            next_cancel_id: 1,
+            scoped_cancels: HashMap::new(),
         }
     }
 }
